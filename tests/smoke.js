@@ -9,6 +9,7 @@ async function answer(p, right = true) {
     const L = self.LU.lesson(); if (!L || L.end) return "none";
     const q = L.q[L.i], W = self.LU.W, click = (sel) => document.querySelector(sel)?.click();
     if (L.checked || q.type === "intro" || q.type === "tip") { click(".lfoot .primary"); return q.type; }
+    if (q.type === "speak") { click('[data-act="nospeak"]'); return "speak"; }
     if (q.type === "match") { for (const w of q.l) { click(`.opt[data-act="m:l:${w}"]`); click(`.opt[data-act="m:r:${w}"]`); } click(".lfoot .primary"); return "match"; }
     if (q.type === "build") { const order = right ? q.s.zh : [q.s.extra]; for (const w of order) { const i = q.tiles.findIndex((t, k) => t === w && !L.built.includes(k)); click(`.tile[data-act="build:${i}"]`); } click(".lfoot .primary"); return "build"; }
     let i = q.type === "tone" ? self.LU.toneOf(W[q.h].p) - 1 : q.opts.indexOf(q.h);
@@ -26,7 +27,7 @@ const state = (p) => p.evaluate(() => JSON.parse(JSON.stringify(self.LU.state())
   const open = async () => {
     const ctx = await b.newContext({ viewport: { width: 390, height: 844 } }), p = await ctx.newPage();
     p.on("pageerror", (e) => errs.push(e.message));
-    p.on("console", (m) => m.type() === "error" && !/fonts\.g|net::ERR|status of 401/.test(m.text()) && errs.push(m.text()));
+    p.on("console", (m) => m.type() === "error" && !/fonts\.g|net::ERR|status of (401|404|409)/.test(m.text()) && errs.push(m.text()));
     return p;
   };
   let shotN = 0;
@@ -49,7 +50,7 @@ const state = (p) => p.evaluate(() => JSON.parse(JSON.stringify(self.LU.state())
   await p.click('[data-act="keep"]');
   await p.waitForSelector("#authform"); await shot(p, "signup");
   await p.fill("#username", user); await p.fill("#password", pass); await p.click('#authform [type="submit"]');
-  await p.waitForSelector(".tabs:not([hidden])");
+  await p.waitForSelector("#tabs:not([hidden])");
   const me = await p.evaluate(() => fetch("/api/me").then((r) => r.json()));
   if (me.username !== user || !me.data.done || !me.data.done.f1l0) fail("signup lost the guest lesson: " + JSON.stringify(me).slice(0, 200));
 
@@ -81,9 +82,39 @@ const state = (p) => p.evaluate(() => JSON.parse(JSON.stringify(self.LU.state())
   await wide(p, "learn"); await shot(p, "learn");
 
   // 5. every tab; reminder settings sync to the account
-  for (const t of ["review", "progress", "me"]) { await p.click(`.tab[data-act="tab:${t}"]`); await wide(p, t); await shot(p, t); }
+  for (const t of ["review", "league", "progress", "me"]) { await p.click(`#tabs .pill > button[data-tab="${t}"]`); await wide(p, t); await shot(p, t); }
+  const friend = "f" + Date.now().toString(36);
+  const ctx2 = await b.newContext(), q2 = await ctx2.newPage();
+  await q2.goto(url);
+  const post = (pg, path, body, method = "POST") => pg.evaluate(([path, body, method]) => fetch(path, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, ...(await r.json()) })), [path, body, method]);
+  if ((await post(q2, "/api/signup", { username: friend, password: pass + "x" })).status !== 200) fail("second learner sign-up");
+  const ghost = await post(p, "/api/friends", { username: "nobody_" + Date.now() });
+  if (ghost.status !== 404) fail("friend request to a missing name: " + ghost.status);
+  if ((await post(q2, "/api/friends", { username: user })).status !== "asked") fail("friend request not sent");
+  await p.evaluate(() => self.STORE.push()); // the save waits 1.2 s for more changes; send it now
+  await p.click('#tabs .pill > button[data-tab="league"]');
+  await p.evaluate(() => self.LU.reloadSocial());
+  await p.waitForSelector('.tiercard');
+  const lg = await p.evaluate(() => fetch("/api/league").then((r) => r.json()));
+  if (!lg.joined || !lg.members.some((m) => m.me && m.xp > 0)) fail("not in this week's league: " + JSON.stringify(lg).slice(0, 300));
+  await shot(p, "league");
+  await p.click('[data-act="seg:friends"]');
+  await p.waitForSelector(`[data-act="accept:${friend}"]`); await shot(p, "friend-request");
+  await p.click(`[data-act="accept:${friend}"]`);
+  await p.waitForSelector(`[data-act="nudge:${friend}"]`);
+  await p.click(`[data-act="nudge:${friend}"]`);
+  await p.waitForFunction((f) => document.querySelector(`[data-act="nudge:${f}"]`)?.textContent === "Nudged", friend); await shot(p, "friends");
+  const nudged = await q2.evaluate(() => fetch("/api/notifications/latest").then((r) => r.json()));
+  if (!nudged.title || !nudged.title.includes(user)) fail("nudge did not reach the friend: " + JSON.stringify(nudged));
+  if ((await post(p, "/api/friends/nudge", { username: friend })).status !== 409) fail("a second nudge the same day went through");
+  await post(q2, "/api/social", { public: false });
+  if ((await post(p, "/api/friends", { username: friend + "zz" })).status !== 404) fail("lookup of a hidden or missing learner differs");
+  await post(q2, "/api/account/delete", { password: pass + "x" });
+  await ctx2.close();
+
   await p.evaluate(async () => { self.STORE.st.settings.remind = true; self.STORE.save(); });
-  await p.click('.tab[data-act="tab:me"]');
+  await p.click('#tabs .pill > button[data-tab="me"]');
+  await p.click('[data-act="smart"]');
   await p.fill("#remindtime", "07:45"); await p.dispatchEvent("#remindtime", "change");
   await p.click('[data-act="notify:weekly"]');
   await shot(p, "reminders");
@@ -100,13 +131,13 @@ const state = (p) => p.evaluate(() => JSON.parse(JSON.stringify(self.LU.state())
   await p.fill("#username", user); await p.fill("#password", "wrong-password"); await p.click('#authform [type="submit"]');
   await p.waitForSelector("#autherr:not([hidden])"); await shot(p, "login-wrong");
   await p.fill("#password", pass); await p.click('#authform [type="submit"]');
-  await p.waitForSelector(".tabs:not([hidden])");
+  await p.waitForSelector("#tabs:not([hidden])");
   const back = await state(p);
-  if (!back.done.f4l0 || back.tested.f1 < 8 || back.settings.time !== "07:45" || back.settings.notify.weekly !== false) fail("sign in did not restore: " + JSON.stringify({ done: back.done, s: back.settings }));
+  if (!back.done.f4l0 || back.tested.f1 < 8 || back.settings.time !== "07:45" || back.settings.notify.weekly !== false || back.settings.smart !== false) fail("sign in did not restore: " + JSON.stringify({ done: back.done, s: back.settings }));
   await shot(p, "signed-in");
 
   // 7. account removal needs the password
-  await p.click('.tab[data-act="tab:me"]'); await p.click('[data-act="del"]');
+  await p.click('#tabs .pill > button[data-tab="me"]'); await p.click('[data-act="del"]');
   await p.fill("#delpw", pass); await p.click('#delform [type="submit"]');
   await p.waitForSelector('[data-act="ob:1"]');
   const gone = await p.evaluate(() => fetch("/api/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ username: "x", password: "y" }) }).then((r) => r.status));

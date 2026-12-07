@@ -29,9 +29,11 @@ GitHub Actions once the repository has the `CLOUDFLARE_API_TOKEN` secret.
 | App | `public/app.js` | Pages, the lesson engine, unit-test gate, reminder and account screens |
 | State and sync | `public/store.js` | One JSON document per learner, kept in the browser and merged with the account's copy |
 | Course | `public/course.js` | Every word and both courses. Content changes go here only |
+| Tab bar | `public/glass.js` | The liquid glass bar and its lens, ported from the Autoply app |
 | API | `src/index.js` | Sign-up and sign-in, progress, push subscriptions, the 15-minute reminder cron |
-| Reminder rules | `src/remind.js` | Which notification, if any, a learner gets now. Pure, tested in `tests/logic.test.mjs` |
-| Database | `schema.sql` | D1 tables: users, sessions, progress, push_subs, notifications, login_ip |
+| Leagues and friends | `src/social.js` | Weekly leagues, friend requests, friend streaks, nudges |
+| Reminder rules | `src/remind.js` | Which notification a learner gets now and in which words (the bandit). Pure, tested in `tests/logic.test.mjs` |
+| Database | `schema.sql` | D1 tables: users, sessions, progress, push_subs, notifications, login_ip, social, league, league_results, friends, sends |
 
 **Sync never overwrites.** Two devices merge: lessons done and words learned are a union, test scores and daily XP
 take the higher value, a word's memory takes the latest review, and the streak comes from the device that practised
@@ -44,6 +46,15 @@ failures an hour lock a network. Every write must be JSON, which a form on anoth
 **Pushes carry no text.** The cron decides, stores the notification, and sends an empty Web Push signed with VAPID. The
 service worker then asks `/api/notifications/latest` with the learner's own cookie. Nothing readable passes through the
 push services.
+
+**Leagues.** A week runs Monday to Sunday, UTC. A learner's first XP of the week puts them in a group of up to 30 in
+their league: Bamboo, Lantern, Silk, Porcelain, Jade, Dragon. At the close the top fifth moves up and, in groups of 5 or
+more, the bottom fifth moves down. League XP comes from the learner's own progress, so the server lets it rise by at most
+30 XP a minute plus 60.
+
+**Friends.** A request, then an accept. Friends see each other's streak and weekly XP, the days they both practised
+(the friend streak) and can nudge once a day. "Show Me in Leagues" off hides a learner from leagues and friend search;
+a missing name, a hidden learner and your own name get the same answer, so nobody can probe who has an account.
 
 **Unit tests gate the road.** A unit's lessons open only after the previous unit's test (10 questions, no pinyin, 8 to
 pass). Jump Here takes a later unit's test and, on a pass, stamps everything before it.
@@ -75,9 +86,24 @@ This app copies none of its name, mascot, art or wording.
 6. **Reminders that know what you did.** A notification at the learner's chosen time only on days without practice,
    a streak warning at 21:00, a nudge while a unit test holds the next unit shut, and a few nudges after days away
    (days 2, 3, 5, 7, 14, 30, then silence). Each kind at most once a day, none between 22:30 and 08:00.
-7. **Leagues and friends.** Weekly leagues drove a large part of Duolingo's growth (same source). Accounts now exist,
-   so leagues are next. Share My Progress is the first step.
-8. **Feedback on every answer.** A sound, a vibration, the right answer shown at once, a running "in a row" count.
+7. **Leagues and friends.** Weekly leagues matched with similar learners
+   ([Duolingo leagues](https://blog.duolingo.com/duolingo-leagues-leaderboards/)). Learners with at least one friend
+   streak are 22% more likely to finish their daily lesson
+   ([friend streak](https://blog.duolingo.com/product-lessons-friend-streak/)), so friends here get one, plus a nudge.
+8. **Reminder words chosen by a bandit.** Duolingo's Recovering Difference Softmax raised daily actives by 0.5% and
+   new-learner retention by 2% ([Yancey and Settles, KDD 2020](https://research.duolingo.com/papers/yancey.kdd20.pdf)).
+   `src/remind.js` follows the paper: a template scores by how much more often learners practise within 2 hours after
+   it than after the others, a template the learner saw recently is penalised (γ 0.017, half-life 15 days), and a
+   softmax at τ 0.01 picks. Until a template has 30 sends it scores neutral, so every template keeps being tried.
+9. **Reminders at the learner's own hour.** By default the reminder comes half an hour before the median time the
+   learner started practising over their last 7 practice days, never before 08:00 or after 21:00.
+10. **Rewards that feed back into practice.** All three daily quests earn a streak freeze; with 2 freezes in hand they
+   earn 15 minutes of double XP instead. Five achievement tracks with levels: streak, words, unit tests, perfect
+   lessons, total XP.
+11. **Speaking and listening slowly.** One "Say it" exercise per lesson where the browser has speech recognition; it
+   never costs a life and "Can't Speak Now" skips it for 15 minutes. Every voice button has a Slow twin at about half
+   speed, one syllable at a time.
+12. **Feedback on every answer.** A sound, a vibration, the right answer shown at once, a running "in a row" count.
 
 ## Why a banking and finance track
 
@@ -111,10 +137,16 @@ different words early, and some things that trip up English speakers in numbers 
 
 Track content: Money, Big numbers, At the bank, Markets, Work and compliance, Crypto. 57 words, 12 lessons, each with
 sentences to build and a tip where a rule matters.
+
+## Security
+
+Static files carry a Content Security Policy (scripts from this site only, no framing), HSTS, nosniff and a
+Permissions-Policy that allows only the microphone (`public/_headers`). A password typed while signed in (change,
+delete) counts toward the same 5-try lockout as signing in. A learner holds 10 push devices at most, 5 test pushes an
+hour, 20 friend requests a day, 100 friends. Deleting an account deletes every row about it, including nudges it sent.
 
 ## Next
 
-- Weekly leagues and friends, now that accounts exist.
 - All 150 HSK 1 words in Everyday, and a Finance unit on payments (支付宝, 微信支付, 二维码).
 - Speaking: repeat-after-me with speech recognition where the browser has it, scored on tones.
 - Stroke order and handwriting.

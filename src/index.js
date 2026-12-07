@@ -1,7 +1,8 @@
 // Learn Mandarin server: accounts, progress sync, push reminders. Static files come from public/ (ASSETS).
 // Sign-in follows the Autoply Worker: PBKDF2 passwords, a random session token kept only as its SHA-256 in the
 // database, an HttpOnly SameSite=Strict cookie, per-account lockout and a per-network limit.
-import { decide } from "./remind.js";
+import { decide, compose, scoreTemplates, localParts } from "./remind.js";
+import * as social from "./social.js";
 
 const now = () => Math.floor(Date.now() / 1000);
 const SESSION_SECONDS = 60 * 86400;
@@ -22,7 +23,7 @@ async function sha(text) {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 function json(data, status = 200, headers = {}) {
-  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...headers } });
+  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", ...headers } });
 }
 const fail = (error, status = 400) => json({ error }, status);
 function sameText(a, b) {
@@ -114,12 +115,26 @@ async function login(req, env) {
   await env.DB.prepare("UPDATE users SET fails = 0, locked_until = 0 WHERE id = ?").bind(row.id).run();
   return startSession(req, env, row.id, { username });
 }
+// A password typed while signed in (change, delete) counts toward the same lockout as signing in: someone holding an
+// open session cannot guess the password without limit
+async function checkPassword(env, user, password) {
+  const row = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(user.id).first();
+  if (row.locked_until > now()) return [row, fail("Too many wrong passwords. Wait 15 minutes.", 429)];
+  if (sameText(await hashPassword(String(password || ""), row.salt), row.hash)) {
+    if (row.fails) await env.DB.prepare("UPDATE users SET fails = 0 WHERE id = ?").bind(row.id).run();
+    return [row, null];
+  }
+  const fails = row.fails + 1, locked = fails >= MAX_FAILS;
+  await env.DB.prepare("UPDATE users SET fails = ?, locked_until = ? WHERE id = ?").bind(locked ? 0 : fails, locked ? now() + LOCK_SECONDS : 0, row.id).run();
+  return [row, fail("The password is wrong.", 401)];
+}
 async function changePassword(req, env, user) {
   const body = await req.json();
-  const row = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(user.id).first();
-  if (!sameText(await hashPassword(String(body.old || ""), row.salt), row.hash)) return fail("The current password is wrong.", 401);
+  const [, wrong] = await checkPassword(env, user, body.old);
+  if (wrong) return wrong;
   const next = String(body.password || "").slice(0, 200);
   if (next.length < 8) return fail("Use at least 8 characters for the password.");
+  if (next.toLowerCase().includes(user.username)) return fail("The password cannot contain the username.");
   const salt = toB64(crypto.getRandomValues(new Uint8Array(16)));
   const token = cookieOf(req);
   await env.DB.batch([
@@ -130,10 +145,10 @@ async function changePassword(req, env, user) {
 }
 async function deleteAccount(req, env, user) {
   const body = await req.json();
-  const row = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(user.id).first();
-  if (!sameText(await hashPassword(String(body.password || ""), row.salt), row.hash)) return fail("The password is wrong.", 401);
+  const [, wrong] = await checkPassword(env, user, body.password);
+  if (wrong) return wrong;
   await env.DB.batch(["sessions", "progress", "push_subs", "notifications"].map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_id = ?`).bind(user.id))
-    .concat(env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id)));
+    .concat(social.forget(env, user.id), env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id)));
   return json({ ok: true }, 200, { "set-cookie": `${cookieName(req)}=; ${cookieFlags(req)}; Max-Age=0` });
 }
 
@@ -169,19 +184,36 @@ async function remember(env, userId, n, day) {
     .bind(userId, n.kind, day, n.title.slice(0, 80), n.body.slice(0, 300), n.place, now()).run();
   return put.meta.changes > 0;
 }
+const H = { json, fail, now, pushTo, remember: (...a) => remember(...a) };
 async function cron(env, date = new Date()) {
+  await social.closeWeeks(H, env, date);
   const { results } = await env.DB.prepare("SELECT p.user_id, p.data FROM progress p WHERE p.user_id IN (SELECT DISTINCT user_id FROM push_subs)").all();
-  let sent = 0;
+  let sent = 0, scores = null, ranks = null;
   for (const r of results) {
     let st;
     try { st = JSON.parse(r.data); } catch { continue; }
-    const n = decide(st, date);
-    if (!n) continue;
-    const day = new Intl.DateTimeFormat("en-CA", { timeZone: safeZone(st.settings?.tz) }).format(date);
-    if (await remember(env, r.user_id, n, day)) sent += await pushTo(env, r.user_id);
+    const d = decide(st, date);
+    if (!d) continue;
+    const day = localParts(date, safeZone(st.settings?.tz)).day;
+    if (await env.DB.prepare("SELECT 1 FROM notifications WHERE user_id = ? AND kind = ? AND day = ?").bind(r.user_id, d.kind, day).first()) continue;
+    // what the templates may mention, fetched only for a learner who gets a reminder now
+    if (!scores) {
+      const { results: rows } = await env.DB.prepare("SELECT tpl, probs, reward FROM sends WHERE at > ? ORDER BY id DESC LIMIT 20000").bind(now() - 30 * 86400).all();
+      scores = scoreTemplates(rows.map((x) => ({ tpl: x.tpl, reward: x.reward, probs: JSON.parse(x.probs) })));
+      ranks = await social.leagueRanks(env, date);
+    }
+    d.v.league = ranks[r.user_id] || null;
+    if (d.kind === "away") d.v.friendsToday = await social.friendsToday(env, r.user_id, date);
+    const { results: seen } = await env.DB.prepare("SELECT tpl, MAX(at) AS at FROM sends WHERE user_id = ? GROUP BY tpl").bind(r.user_id).all();
+    const n = compose(d, scores, Object.fromEntries(seen.map((x) => [x.tpl, (now() - x.at) / 86400])));
+    if (!await remember(env, r.user_id, n, day)) continue;
+    await env.DB.prepare("INSERT INTO sends (user_id, tpl, probs, at) VALUES (?, ?, ?, ?)").bind(r.user_id, n.tpl, JSON.stringify(n.odds), now()).run();
+    sent += await pushTo(env, r.user_id);
   }
   await env.DB.prepare("DELETE FROM notifications WHERE at < ?").bind(now() - 30 * 86400).run();
   await env.DB.prepare("DELETE FROM sessions WHERE expires < ?").bind(now()).run();
+  await env.DB.prepare("DELETE FROM sends WHERE at < ?").bind(now() - 60 * 86400).run();
+  await env.DB.prepare("DELETE FROM login_ip WHERE since < ?").bind(now() - IP_WINDOW).run();
   return sent;
 }
 function safeZone(tz) { try { new Intl.DateTimeFormat("en-CA", { timeZone: tz }); return tz; } catch { return "UTC"; } }
@@ -204,13 +236,18 @@ async function api(req, env) {
   if (p === "/api/me" && m === "GET") {
     const row = await env.DB.prepare("SELECT data, updated FROM progress WHERE user_id = ?").bind(user.id).first();
     const subs = await env.DB.prepare("SELECT COUNT(*) AS n FROM push_subs WHERE user_id = ?").bind(user.id).first();
-    return json({ username: user.username, data: row ? JSON.parse(row.data) : null, updated: row ? row.updated : 0, devices: subs.n });
+    const s = await env.DB.prepare("SELECT tier, public FROM social WHERE user_id = ?").bind(user.id).first();
+    return json({ username: user.username, data: row ? JSON.parse(row.data) : null, updated: row ? row.updated : 0, devices: subs.n, public: s ? !!s.public : true });
   }
   if (p === "/api/progress" && m === "PUT") {
     const body = await req.json();
     const data = cleanData(body.data);
     if (data === null) return fail("That progress could not be saved.");
     const updated = Date.now();
+    const old = await env.DB.prepare("SELECT data FROM progress WHERE user_id = ?").bind(user.id).first();
+    const before = old ? JSON.parse(old.data) : {}, after = JSON.parse(data);
+    // the league and the reminder statistics never stand in the way of saving progress
+    try { await social.recordXp(env, user.id, before, after); await social.rewardSends(env, user.id, before, after, now()); } catch (e) { console.error("league", e.message); }
     await env.DB.prepare("INSERT INTO progress (user_id, data, updated) VALUES (?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET data = excluded.data, updated = excluded.updated").bind(user.id, data, updated).run();
     return json({ updated });
   }
@@ -219,7 +256,10 @@ async function api(req, env) {
   if (p === "/api/push" && m === "POST") {
     const { endpoint } = await req.json();
     if (typeof endpoint !== "string" || endpoint.length > 1000 || !(PUSH_HOSTS.test(endpoint) || (env.PUSH_TEST_PREFIX && endpoint.startsWith(env.PUSH_TEST_PREFIX)))) return fail("That device cannot get reminders.");
-    await env.DB.prepare("INSERT OR REPLACE INTO push_subs (id, user_id, endpoint, created) VALUES (?, ?, ?, ?)").bind(await sha(endpoint), user.id, endpoint, now()).run();
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR REPLACE INTO push_subs (id, user_id, endpoint, created) VALUES (?, ?, ?, ?)").bind(await sha(endpoint), user.id, endpoint, now()),
+      env.DB.prepare("DELETE FROM push_subs WHERE user_id = ? AND id NOT IN (SELECT id FROM push_subs WHERE user_id = ? ORDER BY created DESC LIMIT 10)").bind(user.id, user.id),
+    ]);
     return json({ ok: true });
   }
   if (p === "/api/push" && m === "DELETE") {
@@ -228,10 +268,19 @@ async function api(req, env) {
     return json({ ok: true });
   }
   if (p === "/api/push/test" && m === "POST") {
+    const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND kind LIKE 'test-%' AND at > ?").bind(user.id, now() - 3600).first();
+    if (recent.n >= 5) return fail("Five tests an hour at most. Try again later.", 429);
     const n = { kind: "test-" + hex(4), title: "Reminders are on", body: "This is how a reminder looks. You get one at the time you chose.", place: "me" };
     await remember(env, user.id, n, "test");
     return json({ sent: await pushTo(env, user.id) });
   }
+  if (p === "/api/league" && m === "GET") return social.league(H, env, user);
+  if (p === "/api/friends" && m === "GET") return social.friends(H, env, user);
+  if (p === "/api/friends" && m === "POST") return social.ask(H, env, user, await req.json());
+  if (p === "/api/friends/accept" && m === "POST") return social.accept(H, env, user, await req.json());
+  if (p === "/api/friends" && m === "DELETE") return social.unfriend(H, env, user, await req.json());
+  if (p === "/api/friends/nudge" && m === "POST") return social.nudge(H, env, user, await req.json());
+  if (p === "/api/social" && m === "POST") return social.setPublic(H, env, user, await req.json());
   if (p === "/api/notifications/latest" && m === "GET") {
     const n = await env.DB.prepare("SELECT title, body, place, kind FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 1").bind(user.id).first();
     return json(n ? { title: n.title, body: n.body, place: n.place, tag: n.kind.startsWith("test") ? "test" : n.kind } : {});

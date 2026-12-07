@@ -1,7 +1,7 @@
 // Opens the app instantly and offline and updates it in the background (stale while revalidate). /api is never cached.
 // Reminders: the push carries no words. The service worker asks the server, with the learner's own cookie, what to show.
-const VERSION = "lm-1";
-const SHELL = ["/", "/app.js", "/app.css", "/course.js", "/store.js", "/manifest.webmanifest", "/icon-192.png", "/favicon-32.png", "/apple-touch-icon.png", "/icon-512.png"];
+const VERSION = "lm-2";
+const SHELL = ["/", "/app.js", "/app.css", "/course.js", "/store.js", "/glass.js", "/manifest.webmanifest", "/icon-192.png", "/favicon-32.png", "/apple-touch-icon.png", "/icon-512.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting()));
@@ -36,7 +36,7 @@ self.addEventListener("push", (e) => {
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
   const place = (e.notification.data && e.notification.data.place) || "";
-  const safe = /^(learn|review|progress|me)$/.test(place) ? place : "learn";
+  const safe = /^(learn|review|league|progress|me)$/.test(place) ? place : "learn";
   e.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const c of all) if ("focus" in c) { c.postMessage({ place: safe }); return c.focus(); }

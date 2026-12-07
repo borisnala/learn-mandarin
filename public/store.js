@@ -7,13 +7,14 @@ const zone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZo
 const fresh = () => ({ v: 3, ts: 0, onboarded: false, track: "everyday", goal: 20, pinyin: true, sound: true,
   done: {}, tested: {}, xp: {}, lessons: {}, streak: 0, best: 0, last: "", freezes: 0, frozen: [], words: {}, right: 0, tries: 0,
   quests: { day: "", combo: 0, claimed: false }, summary: {},
-  settings: { remind: false, time: "19:00", tz: zone(), notify: { daily: true, risk: true, tests: true, away: true, weekly: true } } });
+  boost: 0, perfect: 0, times: {}, installed: false, speak: true, speakOff: 0, installLater: 0, achieved: {},
+  settings: { remind: false, smart: true, time: "19:00", tz: zone(), notify: { daily: true, risk: true, tests: true, away: true, weekly: true } } });
 
 function upgrade(s) {
   if (!s || typeof s !== "object") return fresh();
   const base = fresh();
   const out = { ...base, ...s, v: 3, settings: { ...base.settings, ...(s.settings || {}), notify: { ...base.settings.notify, ...((s.settings || {}).notify || {}) } } };
-  for (const k of ["done", "tested", "xp", "lessons", "words"]) if (!out[k] || typeof out[k] !== "object") out[k] = {};
+  for (const k of ["done", "tested", "xp", "lessons", "words", "times", "achieved"]) if (!out[k] || typeof out[k] !== "object") out[k] = {};
   if (!Array.isArray(out.frozen)) out.frozen = [];
   return out;
 }
@@ -45,6 +46,14 @@ function merge(a, b) {
   out.last = lead.last; out.streak = lead.streak; out.best = Math.max(a.best || 0, b.best || 0, out.streak);
   out.frozen = [...new Set([...a.frozen, ...b.frozen])].sort();
   out.right = Math.max(a.right, b.right); out.tries = Math.max(a.tries, b.tries);
+  out.boost = Math.max(a.boost || 0, b.boost || 0); out.perfect = Math.max(a.perfect || 0, b.perfect || 0);
+  out.installed = !!(a.installed || b.installed);
+  // the first practice minute of each day: the earlier one, the last 14 days only
+  out.times = { ...older.times };
+  for (const [d, m] of Object.entries(newer.times)) out.times[d] = Math.min(m, out.times[d] ?? m);
+  out.times = Object.fromEntries(Object.entries(out.times).sort().slice(-14));
+  out.achieved = { ...older.achieved };
+  for (const [k, v] of Object.entries(newer.achieved)) out.achieved[k] = Math.max(v, out.achieved[k] || 0);
   if (a.quests.day === b.quests.day) out.quests = { day: a.quests.day, combo: Math.max(a.quests.combo, b.quests.combo), claimed: a.quests.claimed || b.quests.claimed };
   else out.quests = a.quests.day > b.quests.day ? a.quests : b.quests;
   out.onboarded = a.onboarded || b.onboarded;
@@ -85,7 +94,7 @@ const S = {
   async pull() {
     try {
       const me = await call("/api/me");
-      S.user = { username: me.username, devices: me.devices };
+      S.user = { username: me.username, devices: me.devices, public: me.public !== false };
       const merged = merge(S.st, me.data);
       const changed = !same(merged, me.data || {});
       S.st = merged; S.saveLocal(); S.status = "saved";
@@ -98,7 +107,7 @@ const S = {
   },
   async signup(username, password) {
     const r = await call("/api/signup", "POST", { username, password, data: { ...S.st, ts: Date.now() } });
-    S.user = { username: r.username, devices: 0 }; S.status = "saved";
+    S.user = { username: r.username, devices: 0, public: true }; S.status = "saved";
     return r;
   },
   async login(username, password) {

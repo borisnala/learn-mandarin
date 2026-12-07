@@ -57,6 +57,10 @@ function summary() {
   if (n && n.kind === "lesson") out.next = n.l.t;
   out.week_xp = week.reduce((a, d) => a + (st.xp[d] || 0), 0);
   out.week_days = week.filter((d) => st.xp[d]).length;
+  // the minute the learner usually starts, from the last 7 days they practised (the median, so one odd day does not move it)
+  const mins = Object.values(st.times).slice(-7).sort((a, b) => a - b);
+  if (mins.length >= 2) out.usual = mins[Math.floor(mins.length / 2)];
+  out.installed = !!st.installed;
   return out;
 }
 const save = () => S.save(summary);
@@ -94,8 +98,8 @@ function claimQuests() {
   if (q.claimed || !QUESTS().every((x) => x.now >= x.need)) return "";
   q.claimed = true;
   if (st.freezes < 2) { st.freezes++; return "All quests done. You earned a streak freeze."; }
-  st.xp[today()] = xpToday() + 10;
-  return "All quests done. 10 bonus XP, as you hold 2 freezes already.";
+  st.boost = Date.now() + 15 * 60000;
+  return "All quests done. Double XP for the next 15 minutes.";
 }
 
 // ---------- sound, voice, touch, toast
@@ -114,10 +118,11 @@ function sfx(kind) {
   } catch (e) { /* colours still show the result */ }
   try { navigator.vibrate?.(kind === "bad" ? [30, 40, 30] : 12); } catch (e) {}
 }
-function say(text) {
+// the voice at learning speed, or slow: about half speed, each syllable apart
+function say(text, slow) {
   if (!st.sound || !("speechSynthesis" in window)) return;
   try {
-    const u = new SpeechSynthesisUtterance(text); u.lang = "zh-CN"; u.rate = .8;
+    const u = new SpeechSynthesisUtterance(slow ? [...text].join(" ") : text); u.lang = "zh-CN"; u.rate = slow ? .45 : .8;
     const v = speechSynthesis.getVoices().find((x) => /^zh[-_]?(CN|Hans)?/i.test(x.lang)); if (v) u.voice = v;
     speechSynthesis.cancel(); speechSynthesis.speak(u);
   } catch (e) {}
@@ -145,20 +150,25 @@ const I = {
   speak: '<svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor"><path d="M4 9h4l5-4v14l-5-4H4zm12.5-1.5a6 6 0 010 9l-1.4-1.4a4 4 0 000-6.2zm2.8-2.8a10 10 0 010 14.6l-1.4-1.4a8 8 0 000-11.8z"/></svg>',
   lock: '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M7 10V8a5 5 0 0110 0v2h1v11H6V10zm2 0h6V8a3 3 0 00-6 0z"/></svg>',
   check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  league: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 3h10v2h3v3a4 4 0 01-4 4h-.3A5 5 0 0113 14.9V17h3v4H8v-4h3v-2.1A5 5 0 018.3 12H8a4 4 0 01-4-4V5h3zm0 4H6v1a2 2 0 001 1.7zm10 0v2.7A2 2 0 0018 8V7z"/></svg>',
+  slow: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M3 9h3.5L11 5v14l-4.5-4H3z"/><path d="M14.5 9.5a3.5 3.5 0 010 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  mic: '<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3zm5-3a5 5 0 01-10 0H5a7 7 0 006 6.9V21h2v-3.1A7 7 0 0019 11z"/></svg>',
+  share: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M8 7l4-4 4 4M6 11H5a1 1 0 00-1 1v8a1 1 0 001 1h14a1 1 0 001-1v-8a1 1 0 00-1-1h-1"/></svg>',
+  plusbox: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 8v8M8 12h8"/></svg>',
   bell: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.5 2.5 0 002.4-2h-4.8A2.5 2.5 0 0012 22zm7-5.5l-1.5-2V10a5.5 5.5 0 00-4.2-5.3V4a1.3 1.3 0 10-2.6 0v.7A5.5 5.5 0 006.5 10v4.5L5 16.5V18h14z"/></svg>'
 };
 
 // ---------- pages
 const app = document.getElementById("app"), tabs = document.getElementById("tabs"), box = document.getElementById("lesson");
-const TABS = [["learn", "Learn"], ["review", "Review"], ["progress", "Progress"], ["me", "Profile"]];
+const TABS = [["learn", "Learn"], ["review", "Review"], ["league", "League"], ["progress", "Progress"], ["me", "Profile"]];
 let tab = (location.hash || "#learn").slice(1);
 if (!TABS.some(([k]) => k === tab)) tab = "learn";
 let scrolled = false, ob = 0, auth = null, pwOpen = false, delOpen = false, armed = 0;
-const go = (t) => { tab = t; history.replaceState(null, "", "#" + t); render(); window.scrollTo(0, 0); };
+const go = (t) => { if (t === tab) return app.scrollTo({ top: 0, behavior: "smooth" }); tab = t; history.replaceState(null, "", "#" + t); render(); app.scrollTo(0, 0); };
 
 function head(title) {
   const s = streakNow();
-  return `<div class="top"><h1>${title}</h1><div class="chips"><span class="chip ${s ? "" : "cold"}" title="Day streak">${s ? I.fire : I.fireOff}${s}</span>${st.freezes ? `<span class="chip" title="Streak freezes">${I.ice}${st.freezes}</span>` : ""}<span class="chip" title="XP today">${I.xp}${xpToday()}</span></div></div>`;
+  return `<div class="top"><h1>${title}</h1><div class="chips"><span class="chip ${s ? "" : "cold"}" title="Day streak">${s ? I.fire : I.fireOff}${s}</span>${st.freezes ? `<span class="chip" title="Streak freezes">${I.ice}${st.freezes}</span>` : ""}<span class="chip ${Date.now() < st.boost ? "boost" : ""}" title="${Date.now() < st.boost ? "Double XP is on" : "XP today"}">${I.xp}${Date.now() < st.boost ? "2× " : ""}${xpToday()}</span></div></div>`;
 }
 function ring(v, max) {
   const r = 26, c = 2 * Math.PI * r, f = Math.min(1, v / max);
@@ -211,10 +221,10 @@ function learnPage() {
   const gate = nx && nx.kind === "test" ? `<div class="card gate"><strong>The Unit ${nx.ui + 1} test opens Unit ${nx.ui + 2}</strong><span class="muted">10 questions, no pinyin. 8 right passes.</span><button class="primary" data-act="test:${nx.u.id}">Take the Test</button></div>` : "";
   const nudge = !S.user && seen().length >= 4 ? `<button class="card nudge" data-act="auth:signup"><span class="qico">${I.bell}</span><span class="stack grow"><strong>Save your progress</strong><span class="muted">Create an account to keep your streak on every device and get reminders.</span></span></button>` : "";
   return `${head("Learn")}
-    <div class="pills" role="tablist" aria-label="Course">${Object.entries(TRACKS).map(([k, tr]) => `<button class="pill ${st.track === k ? "on" : ""}" role="tab" aria-selected="${st.track === k}" data-act="track:${k}">${tr.short}</button>`).join("")}<button class="pill" data-act="soon:Intermediate">${I.lock} Intermediate</button><button class="pill" data-act="soon:Advanced">${I.lock} Advanced</button></div>
+    <div class="trackseg" role="tablist" aria-label="Course">${Object.entries(TRACKS).map(([k, tr]) => `<button class="${st.track === k ? "on" : ""}" role="tab" aria-selected="${st.track === k}" data-act="track:${k}">${tr.short}</button>`).join("")}</div>
     ${gate}
     <div class="card"><div class="goal">${ring(xpToday(), st.goal)}<div class="stack grow"><strong>${left ? `${left} XP to today's goal` : "Daily goal reached"}</strong><span class="muted">${nx ? (nx.kind === "test" ? `Next: the Unit ${nx.ui + 1} test` : `Next: ${nx.l.t}`) : `${track().short} course finished`}</span></div></div></div>
-    ${nudge}
+    ${nudge}${installCard()}
     <section class="sec"><h2>Daily Quests</h2><div class="card">${quests}<p class="small">${questDay().claimed ? "Done for today. New quests at midnight." : `All three earn a streak freeze. You hold ${st.freezes} of 2.`}</p></div></section>
     ${units}`;
 }
@@ -242,6 +252,8 @@ function progressPage() {
     <section class="sec"><h2>This Week</h2><div class="group"><div class="bars">${bars}</div></div><p class="note">Gold days reached your goal of ${st.goal} XP.</p></section>
     <section class="sec"><h2>Last 5 Weeks</h2><div class="group"><div class="cal">${cal}</div></div><div class="legend"><span><i style="background:var(--red)"></i>Goal reached</span><span><i style="background:color-mix(in srgb,var(--red) 40%,var(--panel))"></i>Practised</span><span><i style="background:var(--ice)"></i>Freeze used</span></div></section>
     <section class="sec"><h2>${track().name}</h2><div class="group"><div class="row"><span class="stack grow"><span>Words in this course</span><span class="meter red"><i style="width:${knownN / trackWords.length * 100}%"></i></span></span><span class="muted nowrap">${knownN} of ${trackWords.length}</span></div>${unitRows}</div><p class="note">${doneN} of ${ls.length} lessons and ${testsN} of ${track().units.length} unit tests done.</p></section>
+    <section class="sec"><h2>Achievements</h2><div class="group">${BADGES.map((b) => { const lv = badgeLevel(b), goals = b[4], next = goals[lv], now = b[3]();
+      return `<div class="row"><span class="medal lv${lv}" aria-hidden="true">${lv}</span><span class="stack grow"><span>${b[1]}, level ${lv} of ${goals.length}</span><span class="meter"><i style="width:${next ? Math.min(100, now / next * 100) : 100}%"></i></span><span class="small">${next ? `${b[2]}: ${now} of ${next}` : `${b[2]}: ${now}. Every level reached.`}</span></span></div>`; }).join("")}</div></section>
     <button class="ghost" data-act="share">Share My Progress</button>`;
 }
 
@@ -260,7 +272,7 @@ async function remindOn() {
     const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
     await S.call("/api/push", "POST", { endpoint: sub.endpoint });
     st.settings.remind = true; st.settings.tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; save();
-    toast(`Reminders on, at ${st.settings.time} each day`);
+    toast(st.settings.smart ? "Reminders on, half an hour before you usually practise" : `Reminders on, at ${st.settings.time} each day`);
   } catch (e) { toast(e.message || "Reminders could not be turned on."); }
   render();
 }
@@ -279,32 +291,148 @@ function mePage() {
   const blocked = "Notification" in window && Notification.permission === "denied";
   const remind = !S.user
     ? `<div class="group"><button class="row" data-act="auth:signup"><span class="stack"><span>Reminders</span><span class="small">Create an account to get them</span></span><span class="chev"></span></button></div>`
-    : `<div class="group">${sw(s.remind, s.remind ? "remindoff" : "remindon", "Reminders", blocked ? "Blocked in this browser's settings" : iosBrowser() ? "On iPhone, add to Home Screen first" : "")}${s.remind ? `<label class="row"><span>Time</span><input id="remindtime" type="time" value="${esc(s.time)}" class="time"></label>${kinds.map(([k, l, h]) => sw(s.notify[k], "notify:" + k, l, h)).join("")}<button class="row link" data-act="pushtest">Send a Test Reminder</button>` : ""}</div>`;
+    : `<div class="group">${sw(s.remind, s.remind ? "remindoff" : "remindon", "Reminders", blocked ? "Blocked in this browser's settings" : iosBrowser() ? "On iPhone, add to Home Screen first" : "")}${s.remind ? `${sw(s.smart, "smart", "At My Usual Time", st.summary.usual !== undefined ? `Half an hour before ${String(Math.floor(st.summary.usual / 60)).padStart(2, "0")}:${String(st.summary.usual % 60).padStart(2, "0")}, when you usually practise` : "Learns when you practise. Until then, the time below")}${s.smart && st.summary.usual !== undefined ? "" : `<label class="row"><span>Time</span><input id="remindtime" type="time" value="${esc(s.time)}" class="time"></label>`}${kinds.map(([k, l, h]) => sw(s.notify[k], "notify:" + k, l, h)).join("")}<button class="row link" data-act="pushtest">Send a Test Reminder</button>` : ""}</div>`;
   const account = S.user
     ? `<div class="group"><div class="row"><span>Username</span><span class="muted">${esc(S.user.username)}</span></div><div class="row"><span>Progress</span><span class="muted">${S.status === "offline" ? "Not saved, no connection" : "Saved to your account"}</span></div>
         <button class="row link" data-act="pw">Change Password</button>
         ${pwOpen ? `<form class="row form" id="pwform"><input id="oldpw" type="password" autocomplete="current-password" placeholder="Current password" required><input id="newpw" type="password" autocomplete="new-password" placeholder="New password, 8 characters or more" minlength="8" required><button class="primary" type="submit">Save Password</button></form>` : ""}
+        ${sw(S.user.public, "privacy", "Show Me in Leagues", "Others see your username and weekly XP. Off: no league, no friend requests")}
         <button class="row link" data-act="logout">Sign Out</button></div>`
     : `<div class="group"><button class="row link" data-act="auth:signup">Create Account</button><button class="row link" data-act="auth:login">Sign In</button></div><p class="note">Without an account, progress stays in this browser only.</p>`;
   return `${head("Profile")}
     <section class="sec"><h2>Account</h2>${account}</section>
+    ${standalone() ? "" : `<section class="sec"><h2>App</h2><div class="group"><button class="row link" data-act="install">Add to Home Screen</button></div><p class="note">Full screen, offline, and ${iosBrowser() ? "on iPhone the only way to get reminders" : "one tap from your Home Screen"}.</p></section>`}
     <section class="sec"><h2>Reminders</h2>${remind}</section>
-    <section class="sec"><h2>Course</h2><div class="group">${Object.entries(TRACKS).map(([k, tr]) => `<button class="row" data-act="track:${k}"><span class="stack"><span>${tr.name}</span><span class="small">${tr.blurb}</span></span>${st.track === k ? `<span class="tick">${I.check}</span>` : ""}</button>`).join("")}</div><p class="note">Each course keeps its own road. Words learned count in both.</p></section>
+    <section class="sec"><h2>Course</h2><div class="group">${Object.entries(TRACKS).map(([k, tr]) => `<button class="row" data-act="track:${k}"><span class="stack"><span>${tr.name}</span><span class="small">${tr.blurb}</span></span>${st.track === k ? `<span class="tick">${I.check}</span>` : ""}</button>`).join("")}</div><p class="note">Each course keeps its own road. Words learned count in both. Intermediate and Advanced come after these two.</p></section>
     <section class="sec"><h2>Daily Goal</h2><div class="group"><div class="row"><span>XP a day</span><span class="seg">${[10, 20, 30, 50].map((g) => `<button class="${st.goal === g ? "on" : ""}" data-act="goal:${g}">${g}</button>`).join("")}</span></div></div><p class="note">A lesson gives 10 XP, 15 with no mistakes. A unit test gives 20. One lesson a day keeps the streak.</p></section>
-    <section class="sec"><h2>Lessons</h2><div class="group">${sw(st.pinyin, "flip:pinyin", "Show Pinyin", "Unit tests always hide it")}${sw(st.sound, "flip:sound", "Sound", "The Mandarin voice and answer tones")}<div class="row"><span>Streak freezes</span><span class="chip flat">${I.ice}${st.freezes} of 2</span></div></div><p class="note">A freeze keeps your streak on a missed day. Finish all daily quests to earn one.</p></section>
+    <section class="sec"><h2>Lessons</h2><div class="group">${sw(st.pinyin, "flip:pinyin", "Show Pinyin", "Unit tests always hide it")}${sw(st.sound, "flip:sound", "Sound", "The Mandarin voice and answer tones")}${Rec ? sw(st.speak, "flip:speak", "Speaking Exercises", "Say a word out loud, once a lesson") : ""}<div class="row"><span>Streak freezes</span><span class="chip flat">${I.ice}${st.freezes} of 2</span></div></div><p class="note">A freeze keeps your streak on a missed day. Finish all daily quests to earn one.</p></section>
     <section class="sec"><div class="group"><button class="row danger" data-act="reset">${S.user ? "Reset Progress" : "Reset Progress on This Device"}</button>${S.user ? `<button class="row danger" data-act="del">Delete Account</button>${delOpen ? `<form class="row form" id="delform"><input id="delpw" type="password" autocomplete="current-password" placeholder="Password, to confirm" required><button class="primary danger-fill" type="submit">Delete Account and Progress</button></form>` : ""}` : ""}</div></section>`;
+}
+
+// ---------- speaking: the browser's speech recognition, where it has one. Never costs a life: two tries, then on
+const Rec = self.SpeechRecognition || self.webkitSpeechRecognition;
+const canSpeak = () => !!Rec && st.speak && st.sound && Date.now() > (st.speakOff || 0);
+function listen() {
+  const mine = L, q = L.q[L.i];
+  if (L.listening || L.spoke) return;
+  let r;
+  try { r = new Rec(); } catch (e) { return toast("This browser cannot listen. Tap Can't Speak Now."); }
+  r.lang = "zh-CN"; r.maxAlternatives = 5; r.interimResults = false;
+  L.listening = true; draw();
+  r.onresult = (e) => {
+    if (L !== mine) return;
+    const heard = [...e.results[0]].map((a) => a.transcript.replace(/[\s，。！？、,.!?]/g, ""));
+    L.heard = heard[0] || ""; L.saidN++;
+    if (heard.some((a) => a.includes(q.h))) { L.spoke = "ok"; L.right++; L.tries++; st.right++; st.tries++; learn(q.h, true); sfx("ok"); }
+    else if (L.saidN >= 2) { L.spoke = "skip"; sfx("bad"); }
+    else sfx("bad");
+  };
+  r.onerror = (e) => {
+    if (L !== mine) return;
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") { st.speakOff = Date.now() + 864e5; save(); L.spoke = "skip"; toast("The microphone is blocked, so speaking is off for today."); }
+  };
+  r.onend = () => { if (L === mine && !L.end) { L.listening = false; draw(); } };
+  try { r.start(); } catch (e) { L.listening = false; draw(); }
+}
+
+// ---------- achievements: five tracks, each with levels
+const totalXp = () => Object.values(st.xp).reduce((a, b) => a + b, 0);
+const BADGES = [
+  ["streak", "Steady", "Day streak", () => Math.max(st.best, streakNow()), [3, 7, 14, 30, 100]],
+  ["words", "Wordsmith", "Words learned", () => seen().length, [10, 25, 50, 97]],
+  ["tests", "Examiner", "Unit tests passed", () => Object.keys(st.tested).length, [1, 3, 6, 11]],
+  ["perfect", "Flawless", "Lessons with no mistakes", () => st.perfect || 0, [1, 10, 25, 50]],
+  ["xp", "Scholar", "Total XP", totalXp, [100, 500, 1000, 5000]],
+];
+const badgeLevel = ([, , , now, goals]) => goals.filter((g) => now() >= g).length;
+function newBadges() {
+  const out = [];
+  for (const b of BADGES) { const lv = badgeLevel(b); if (lv > (st.achieved[b[0]] || 0)) { st.achieved[b[0]] = lv; out.push(`${b[1]}, level ${lv}`); } }
+  return out;
+}
+
+// ---------- the Home Screen: Android and desktop browsers offer an install prompt, iPhone needs Share, Add to Home Screen
+let installEvt = null;
+const standalone = () => !!(navigator.standalone || matchMedia("(display-mode: standalone)").matches);
+const canInstall = () => !standalone() && (!!installEvt || iosBrowser());
+addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvt = e; if (!L && !auth) render(); });
+addEventListener("appinstalled", () => { st.installed = true; save(); });
+const installCard = () => canInstall() && Object.keys(st.done).length >= 1 && Date.now() > (st.installLater || 0)
+  ? `<div class="card install"><div class="row0"><img src="/icon-192.png" alt="" width="48" height="48"><span class="stack grow"><strong>Add Learn Mandarin to your Home Screen</strong><span class="muted">It opens full screen and works offline.${iosBrowser() ? " On iPhone it is also the only way to get reminders." : ""}</span></span></div><div class="row0"><button class="primary" data-act="install">Add to Home Screen</button><button class="ghost slim" data-act="installlater">Not Now</button></div></div>` : "";
+async function install() {
+  if (installEvt) { installEvt.prompt(); const c = await installEvt.userChoice.catch(() => null); installEvt = null; if (c && c.outcome === "accepted") { st.installed = true; save(); } return render(); }
+  sheet(`<h2>Add to Home Screen</h2><ol class="steps2"><li>Tap ${I.share} <strong>Share</strong> in the browser's toolbar.</li><li>Scroll down and tap ${I.plusbox} <strong>Add to Home Screen</strong>.</li><li>Tap <strong>Add</strong>. Then open Learn Mandarin from the Home Screen.</li></ol><button class="primary" data-act="closesheet">Done</button>`);
+}
+const sheetEl = document.getElementById("sheet");
+function sheet(html) { sheetEl.innerHTML = `<div class="sheetback" data-act="closesheet"></div><div class="sheet2" role="dialog" aria-modal="true">${html}</div>`; sheetEl.hidden = false; sheetEl.querySelector(".primary")?.focus(); }
+const closeSheet = () => { sheetEl.hidden = true; sheetEl.innerHTML = ""; };
+
+// ---------- leagues and friends
+const TIER = [["Bamboo", "竹", "#3f8f4a"], ["Lantern", "灯", "#d7261e"], ["Silk", "丝", "#b5579b"], ["Porcelain", "瓷", "#2f6db5"], ["Jade", "玉", "#11805f"], ["Dragon", "龙", "#b07800"]];
+const social = { league: null, data: null, at: 0, loading: false, seg: "league", err: "" };
+async function loadSocial(force) {
+  if (!S.user || social.loading || (!force && Date.now() - social.at < 30000)) return;
+  social.loading = true;
+  try {
+    const [lg, fr] = await Promise.all([S.call("/api/league"), S.call("/api/friends")]);
+    social.league = lg; social.data = fr; social.err = "";
+    if (lg.result) social.result = lg.result;
+  } catch (e) { social.err = e.message; }
+  social.loading = false; social.at = Date.now();
+  if (!L && !auth) render();
+}
+const left = (ms) => { const h = Math.max(0, Math.floor(ms / 36e5)); return h >= 48 ? `${Math.floor(h / 24)} days` : h >= 1 ? `${h} hours` : "less than an hour"; };
+const avatar = (name, me) => `<span class="ava ${me ? "me" : ""}" aria-hidden="true">${esc(name[0].toUpperCase())}</span>`;
+function leaguePage() {
+  if (!S.user) return `${head("League")}<div class="card"><strong>Leagues and friends need an account</strong><span class="muted">Each week you join up to 29 other learners. The top fifth moves up a league. Add friends to keep a streak together.</span><button class="primary" data-act="auth:signup">Create Account</button><button class="ghost" data-act="auth:login">Sign In</button></div>`;
+  const seg = `<div class="trackseg" role="tablist" aria-label="League or friends">${[["league", "League"], ["friends", `Friends${social.data && social.data.incoming.length ? ` (${social.data.incoming.length})` : ""}`]].map(([k, n]) => `<button class="${social.seg === k ? "on" : ""}" role="tab" aria-selected="${social.seg === k}" data-act="seg:${k}">${n}</button>`).join("")}</div>`;
+  if (!social.league || !social.data) return `${head("League")}${seg}<div class="card"><span class="muted">${social.err ? esc(social.err) : "Loading"}</span>${social.err ? '<button class="ghost" data-act="reload">Try Again</button>' : ""}</div>`;
+  return `${head("League")}${seg}${social.seg === "friends" ? friendsPart() : leaguePart()}`;
+}
+function leaguePart() {
+  const lg = social.league, t = TIER[lg.tier], res = social.result;
+  const ladder = TIER.map(([n, g, c], i) => `<span class="rung ${i === lg.tier ? "on" : i < lg.tier ? "past" : ""}" style="--c:${c}" title="${n}">${g}</span>`).join("");
+  const moved = res && (res.tier_to > res.tier_from ? `You finished number ${res.rank} of ${res.size} and moved up to ${TIER[res.tier_to][0]}.` : res.tier_to < res.tier_from ? `You finished number ${res.rank} of ${res.size} and moved down to ${TIER[res.tier_to][0]}.` : `You finished number ${res.rank} of ${res.size} and stay in ${TIER[res.tier_to][0]}.`);
+  let rows = "";
+  if (lg.joined) {
+    const n = lg.members.length;
+    rows = lg.members.map((m, i) => {
+      const zone = i < lg.promote ? "up" : i >= n - lg.demote ? "down" : "";
+      const line = i === lg.promote && lg.promote ? '<div class="zone up">Promotion zone above</div>' : lg.demote && i === n - lg.demote ? '<div class="zone down">Demotion zone below</div>' : "";
+      return `${line}<div class="row lrow ${m.me ? "me" : ""} ${zone}"><span class="rank">${i + 1}</span>${avatar(m.name, m.me)}<span class="stack grow"><span>${esc(m.name)}${m.me ? " (you)" : ""}</span>${m.friend ? '<span class="small">Friend</span>' : ""}</span><span class="num">${m.xp} XP</span></div>`;
+    }).join("");
+  }
+  return `${moved ? `<div class="card result"><strong>Last week</strong><span class="muted">${moved}</span></div>` : ""}
+    <div class="card tiercard"><div class="seal hz" style="background:${t[2]};box-shadow:inset 0 0 0 3px rgba(255,255,255,.85),inset 0 0 0 6px ${t[2]},0 3px 0 rgba(0,0,0,.25)">${t[1]}</div><span class="stack grow"><strong>${t[0]} League</strong><span class="muted">Ends in ${left(lg.ends - Date.now())}</span></span></div>
+    <div class="ladder" aria-label="Leagues, lowest to highest">${ladder}</div>
+    ${!lg.public ? '<p class="note">You are hidden from leagues. Turn it on in Profile, Account.</p>' : !lg.joined ? `<div class="card"><strong>Earn XP to join this week's league</strong><span class="muted">Your first lesson puts you in a group of up to 30 learners in ${t[0]}.</span><button class="primary" data-act="tab:learn">Start a Lesson</button></div>` : `<div class="group">${rows}</div>`}
+    <p class="note">Weeks end on Sunday at midnight UTC. The top fifth of a group moves up a league. In groups of 5 or more, the bottom fifth moves down.${lg.joined && lg.members.length < 5 ? " Few learners are in your group this week, so it fills as more join." : ""}</p>`;
+}
+function friendsPart() {
+  const d = social.data, me = S.user.username;
+  const inc = d.incoming.map((n) => `<div class="row">${avatar(n)}<span class="stack grow"><span>${esc(n)}</span><span class="small">Wants to be friends</span></span><button class="pillbtn on" data-act="accept:${esc(n)}">Accept</button><button class="pillbtn" data-act="unfriend:${esc(n)}">Decline</button></div>`).join("");
+  const list = d.friends.map((f) => `<div class="row">${avatar(f.name)}<span class="stack grow"><span>${esc(f.name)}</span><span class="small">${f.streak ? `${f.streak} day streak` : "No streak"}, ${f.week_xp} XP this week</span></span>${f.together ? `<span class="chip flat" title="Days you both practised">${I.fire}${f.together}</span>` : ""}${f.today ? `<span class="done-tag">Done today</span>` : `<button class="pillbtn" data-act="nudge:${esc(f.name)}" ${f.nudged ? "disabled" : ""}>${f.nudged ? "Nudged" : "Nudge"}</button>`}</div>`).join("");
+  const out = d.outgoing.map((n) => `<div class="row">${avatar(n)}<span class="grow muted">${esc(n)}, waiting</span><button class="pillbtn" data-act="unfriend:${esc(n)}">Cancel</button></div>`).join("");
+  return `<form class="card" id="friendform"><strong>Add a friend</strong><span class="muted">Your username is ${esc(me)}.</span><div class="row0"><input id="friendname" class="input" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="24" placeholder="Their username" aria-label="Their username" required><button class="primary slim" type="submit">Add</button></div><p class="error" hidden></p><button class="ghost" type="button" data-act="sharename">Share My Username</button></form>
+    ${inc ? `<section class="sec"><h2>Requests</h2><div class="group">${inc}</div></section>` : ""}
+    <section class="sec"><h2>Friends</h2>${list ? `<div class="group">${list}</div>` : '<div class="card"><span class="muted">No friends yet. Learners with a friend to practise with are more likely to keep going.</span></div>'}</section>
+    ${out ? `<section class="sec"><h2>Sent</h2><div class="group">${out}</div></section>` : ""}
+    <p class="note">The flame beside a friend counts the days you both practised since you became friends. Nudge sends them a reminder, once a day.</p>`;
 }
 function render() {
   if (auth) { app.innerHTML = authPage(); tabs.hidden = true; document.getElementById("username")?.focus(); return; }
   if (!st.onboarded) { app.innerHTML = welcome(); tabs.hidden = true; return; }
   tabs.hidden = false;
-  app.innerHTML = tab === "review" ? reviewPage() : tab === "progress" ? progressPage() : tab === "me" ? mePage() : learnPage();
-  const due = dueWords().length;
-  tabs.innerHTML = TABS.map(([k, n]) => `<button class="tab ${tab === k ? "on" : ""}" data-act="tab:${k}" ${tab === k ? 'aria-current="page"' : ""}><span class="ti">${I[k]}${k === "review" && due ? `<span class="badge">${due > 99 ? "99+" : due}</span>` : ""}</span>${n}</button>`).join("");
+  app.innerHTML = tab === "review" ? reviewPage() : tab === "progress" ? progressPage() : tab === "me" ? mePage() : tab === "league" ? leaguePage() : learnPage();
+  if (!tabs.firstChild) GLASS.mount(tabs, TABS.map(([k, n]) => [k, n, I[k]]), go);
+  GLASS.mark(tab);
+  GLASS.badge("review", dueWords().length);
+  GLASS.badge("league", social.data ? social.data.incoming.length : 0);
+  if (tab === "league") loadSocial();
   if (tab === "learn" && !scrolled) {
     scrolled = true;
     const n = app.querySelector(".node.next");
-    if (n) { const y = n.getBoundingClientRect().top + window.scrollY - window.innerHeight * .62; if (y > 0) window.scrollTo(0, y); }
+    if (n) { const y = n.getBoundingClientRect().top + app.scrollTop - innerHeight * .62; if (y > 0) app.scrollTo(0, y); }
   }
 }
 
@@ -323,6 +451,7 @@ function buildLesson(l) {
   l.w.forEach((h) => { if (!st.words[h]) q.push({ type: "intro", h }); });
   l.w.forEach((h, i) => q.push(mix[i % 3](h, from)));
   const tones = shuffle(l.w.filter(canTone)); if (tones.length) q.push({ type: "tone", h: tones[0] });
+  if (canSpeak()) q.push({ type: "speak", h: shuffle(l.w)[0] });
   if (l.w.length >= 3) q.push({ type: "match", words: shuffle(l.w).slice(0, 4) });
   l.s.forEach((s) => q.push({ type: "build", s }));
   shuffle(l.w).slice(0, 2).forEach((h, i) => q.push(mix[(i + 1) % 3](h, from)));
@@ -356,18 +485,21 @@ function start(kind, ref) {
 const showPy = () => st.pinyin && !(L && L.test);
 const pyOf = (h) => (showPy() ? `<span class="py">${W[h].p}</span>` : "");
 function body(q) {
-  const kinds = { tip: "Tip", intro: "New word", meaning: "Pick the meaning", hanzi: "Pick the word", listen: "Listen", tone: "Which tone?", match: "Match the pairs", build: "Build the sentence" };
+  const kinds = { speak: "Say it", tip: "Tip", intro: "New word", meaning: "Pick the meaning", hanzi: "Pick the word", listen: "Listen", tone: "Which tone?", match: "Match the pairs", build: "Build the sentence" };
   const sel = (i, right) => L.checked ? (right ? "ok" : L.pick === i ? "bad" : "") : L.pick === i ? "sel" : "";
   const h = `<span class="kind">${L.test ? (L.kind === "jump" ? "Jump ahead test" : "Unit test") : kinds[q.type]}</span>`;
   if (q.type === "tip") return h + `<div class="tipcard"><strong>${q.tip.title}</strong><span>${q.tip.body.replace(/([一-鿿]+)/g, '<span class="hz">$1</span>')}</span></div>`;
-  if (q.type === "intro") return h + `<div class="big"><span class="hz">${q.h}</span><span class="py">${W[q.h].p}</span><strong class="mean">${W[q.h].e}</strong><button class="say" data-act="say:${q.h}" aria-label="Play">${I.speak}</button></div><p class="muted">Say it out loud after the voice.</p>`;
-  if (q.type === "meaning") return h + `<div class="big"><span class="hz">${q.h}</span>${showPy() ? `<span class="py">${W[q.h].p}</span>` : ""}<button class="say sm" data-act="say:${q.h}" aria-label="Play">${I.speak}</button></div><div class="opts">${q.opts.map((o, i) => `<button class="opt ${sel(i, o === q.h)}" data-act="pick:${i}">${W[o].e}</button>`).join("")}</div>`;
+  if (q.type === "intro") return h + `<div class="big"><span class="hz">${q.h}</span><span class="py">${W[q.h].p}</span><strong class="mean">${W[q.h].e}</strong>${voice(q.h)}</div><p class="muted">Say it out loud after the voice.</p>`;
+  if (q.type === "meaning") return h + `<div class="big"><span class="hz">${q.h}</span>${showPy() ? `<span class="py">${W[q.h].p}</span>` : ""}${voice(q.h, "sm")}</div><div class="opts">${q.opts.map((o, i) => `<button class="opt ${sel(i, o === q.h)}" data-act="pick:${i}">${W[o].e}</button>`).join("")}</div>`;
   if (q.type === "hanzi") return h + `<p class="ask">Which one means “${W[q.h].e}”?</p><div class="opts">${q.opts.map((o, i) => `<button class="opt ${sel(i, o === q.h)}" data-act="pick:${i}"><span class="hz">${o}</span>${pyOf(o)}</button>`).join("")}</div>`;
-  if (q.type === "listen") return h + `<div class="big"><button class="say" data-act="say:${q.h}" aria-label="Play again">${I.speak}</button><span class="small">${L.reveal || !st.sound ? W[q.h].p : `<button class="small under" data-act="reveal">No sound? Show pinyin</button>`}</span></div><div class="opts">${q.opts.map((o, i) => `<button class="opt ${sel(i, o === q.h)}" data-act="pick:${i}"><span class="hz">${o}</span></button>`).join("")}</div>`;
+  if (q.type === "listen") return h + `<div class="big">${voice(q.h)}<span class="small">${L.reveal || !st.sound ? W[q.h].p : `<button class="small under" data-act="reveal">No sound? Show pinyin</button>`}</span></div><div class="opts">${q.opts.map((o, i) => `<button class="opt ${sel(i, o === q.h)}" data-act="pick:${i}"><span class="hz">${o}</span></button>`).join("")}</div>`;
   if (q.type === "tone") {
     const base = plain(W[q.h].p), t = toneOf(W[q.h].p), names = ["high, flat", "rising", "dipping", "falling"];
-    return h + `<div class="big"><span class="hz">${q.h}</span><span class="py">${base}</span><button class="say sm" data-act="say:${q.h}" aria-label="Play">${I.speak}</button></div><div class="opts">${[1, 2, 3, 4].map((n) => `<button class="opt ${sel(n - 1, n === t)}" data-act="pick:${n - 1}"><span class="tonepy">${markTone(base, n)}</span><span class="py">Tone ${n}, ${names[n - 1]}</span></button>`).join("")}</div>`;
+    return h + `<div class="big"><span class="hz">${q.h}</span><span class="py">${base}</span>${voice(q.h, "sm")}</div><div class="opts">${[1, 2, 3, 4].map((n) => `<button class="opt ${sel(n - 1, n === t)}" data-act="pick:${n - 1}"><span class="tonepy">${markTone(base, n)}</span><span class="py">Tone ${n}, ${names[n - 1]}</span></button>`).join("")}</div>`;
   }
+  if (q.type === "speak") return h + `<div class="big"><span class="hz">${q.h}</span><span class="py">${W[q.h].p}</span>${voice(q.h, "sm")}</div>
+    <div class="speakbox"><button class="mic ${L.listening ? "on" : ""}" data-act="listen" aria-label="${L.listening ? "Listening" : "Tap and say it"}">${I.mic}</button><span class="muted" role="status">${L.spoke === "ok" ? '<strong class="goodtext">Well said</strong>' : L.spoke === "skip" ? `Heard <span class="hz">${esc(L.heard || "nothing")}</span>. Fine, on to the next one.` : L.listening ? "Listening" : L.heard ? `Heard <span class="hz">${esc(L.heard)}</span>. Try once more.` : "Tap, then say it"}</span></div>
+    <button class="ghost" data-act="nospeak">Can't Speak Now</button>`;
   if (q.type === "match") {
     if (!q.l) { q.l = shuffle(q.words); q.r = shuffle(q.words); }
     const c = (side, w) => L.matched.includes(w) ? "ok done" : L.left && L.left.side === side && L.left.w === w ? "sel" : L.bad && L.bad.includes(side + w) ? "bad" : "";
@@ -376,9 +508,11 @@ function body(q) {
   if (!q.tiles) q.tiles = shuffle([...q.s.zh, q.s.extra]);
   return h + `<p class="ask">${q.s.en}</p><div class="answer">${L.built.map((ti, k) => `<button class="tile hz" data-act="unbuild:${k}">${q.tiles[ti]}${pyOf(q.tiles[ti])}</button>`).join("")}</div><div class="bank">${q.tiles.map((w, ti) => `<button class="tile hz ${L.built.includes(ti) ? "used" : ""}" data-act="build:${ti}">${w}${pyOf(w)}</button>`).join("")}</div>`;
 }
+// the voice button and, beside it, the same words at half speed
+const voice = (h, size = "") => `<span class="voices"><button class="say ${size}" data-act="say:${h}" aria-label="Play">${I.speak}</button><button class="slowbtn" data-act="slow:${h}" aria-label="Play slowly">${I.slow}Slow</button></span>`;
 const answerText = (q) => q.type === "build" ? `${q.s.zh.join("")}, ${q.s.zh.map((w) => W[w].p).join(" ")}` : q.type === "tone" ? `${W[q.h].p}, tone ${toneOf(W[q.h].p)}` : `${q.h} ${W[q.h].p}, ${W[q.h].e}`;
-const auto = (q) => q.type === "intro" || q.type === "tip" || q.type === "match";
-const ready = (q) => q.type === "intro" || q.type === "tip" || (q.type === "match" ? L.matched.length === q.words.length : q.type === "build" ? L.built.length > 0 : L.pick !== null);
+const auto = (q) => q.type === "intro" || q.type === "tip" || q.type === "match" || q.type === "speak";
+const ready = (q) => q.type === "intro" || q.type === "tip" || (q.type === "speak" ? !!L.spoke : false) || (q.type === "match" ? L.matched.length === q.words.length : q.type === "build" ? L.built.length > 0 : L.pick !== null);
 function draw() {
   if (L.end) return drawEnd();
   const q = L.q[L.i], pct = L.solved / L.total * 100;
@@ -405,9 +539,9 @@ function advance() {
   const q = L.q[L.i];
   if (q.type === "intro" && !st.words[q.h]) st.words[q.h] = { h: 1, t: Date.now(), n: 0, r: 0 };
   if (q.type === "match") { L.tries++; st.tries++; L.right++; st.right++; }
-  if (q.type !== "intro" && q.type !== "tip" && (L.checked === "ok" || q.type === "match" || L.kind !== "lesson")) L.solved++;
+  if (q.type !== "intro" && q.type !== "tip" && (L.checked === "ok" || q.type === "match" || q.type === "speak" || L.kind !== "lesson")) L.solved++;
   if (L.lives <= 0) { L.end = "out"; save(); return draw(); }
-  Object.assign(L, { i: L.i + 1, pick: null, built: [], matched: [], left: null, bad: null, checked: null, reveal: false });
+  Object.assign(L, { i: L.i + 1, pick: null, built: [], matched: [], left: null, bad: null, checked: null, reveal: false, spoke: null, heard: "", listening: false, saidN: 0 });
   if (L.i >= L.q.length) return finish();
   const nq = L.q[L.i];
   if (nq.type === "intro" || nq.type === "listen") setTimeout(() => say(nq.h), 250);
@@ -429,7 +563,10 @@ function finish() {
   }
   if (L.kind === "review") gain = 5 + L.right;
   L.milestone = 0;
+  if (gain && Date.now() < st.boost) { gain *= 2; L.boosted = true; }
+  if (L.kind === "lesson" && !L.miss) st.perfect = (st.perfect || 0) + 1;
   if (gain) {
+    if (st.times[today()] === undefined) { const d = new Date(); st.times[today()] = d.getHours() * 60 + d.getMinutes(); st.times = Object.fromEntries(Object.entries(st.times).sort().slice(-14)); }
     st.xp[today()] = xpToday() + gain;
     if (L.kind === "lesson") st.lessons[today()] = lessonsToday() + 1;
     if (st.last !== today()) {
@@ -438,6 +575,7 @@ function finish() {
     }
   }
   L.quest = claimQuests();
+  L.badges = newBadges();
   L.gain = gain; L.end = "done"; save(); sfx(L.pass ? "done" : "bad"); draw();
 }
 function drawEnd() {
@@ -448,7 +586,8 @@ function drawEnd() {
   if (L.end === "out") { title = "Out of lives"; sub = "Five mistakes end a lesson. The words feel easier the second time."; }
   else if (L.test) { title = L.pass ? (L.kind === "jump" ? "You jumped ahead" : "Unit test passed") : "Not passed yet"; sub = `${L.right} of 10 right. ${L.pass ? "The next unit is open." : "You need 8. Practise the unit's lessons and try again."}`; }
   else { title = L.kind === "review" ? "Review done" : "Lesson complete"; sub = L.kind === "review" ? "These words now wait longer before they come back." : L.miss ? "Words you missed come back sooner in Review." : "No mistakes. 5 bonus XP."; }
-  const extra = [L.milestone ? `<div class="milestone">${I.fire}${L.milestone} day streak</div>` : "", L.quest ? `<div class="milestone">${I.ice}${L.quest}</div>` : ""].join("");
+  const extra = [L.milestone ? `<div class="milestone">${I.fire}${L.milestone} day streak</div>` : "", L.quest ? `<div class="milestone">${I.ice}${L.quest}</div>` : "",
+    L.boosted ? `<div class="milestone">${I.xp}Double XP</div>` : "", ...(L.badges || []).map((b) => `<div class="milestone">${I.league}${esc(b)}</div>`)].join("");
   const keep = !failed && !S.user && L.kind === "lesson";
   box.innerHTML = `<div class="lesson" role="dialog" aria-label="Result"><div class="lbody end">${failed ? `<div class="dot hz">${glyph}</div>` : `<div class="seal hz ${glyph === "考" ? "gold" : ""}">${glyph}</div>`}<h1>${title}</h1><p class="muted narrow">${sub}</p>${extra}
     <div class="endstats"><div><strong class="goldtext">+${L.gain || 0}</strong><span class="small">XP</span></div><div><strong>${acc}%</strong><span class="small">Right</span></div><div><strong>${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}</strong><span class="small">Time</span></div></div></div>
@@ -466,7 +605,12 @@ document.addEventListener("submit", async (e) => {
       const u = f.username.value.trim(), p = f.password.value;
       if (auth === "signup") { await S.signup(u, p); toast("Account created. Your progress is saved."); }
       else { await S.login(u, p); st = S.st; toast(`Signed in as ${S.user.username}`); }
-      st = S.st; auth = null; scrolled = false; render(); return;
+      st = S.st; auth = null; scrolled = false; social.at = 0; social.league = social.data = social.result = null; render(); loadSocial(); return;
+    }
+    if (f.id === "friendform") {
+      const r = await S.call("/api/friends", "POST", { username: f.friendname.value.trim() });
+      toast(r.status === "ok" ? "You are friends now." : "Request sent. You become friends when they accept.");
+      f.friendname.value = ""; await loadSocial(true); btn.disabled = false; return;
     }
     if (f.id === "pwform") { await S.call("/api/password", "POST", { old: f.oldpw.value, password: f.newpw.value }); pwOpen = false; toast("Password changed. Other devices sign in again."); render(); return; }
     if (f.id === "delform") { await S.call("/api/account/delete", "POST", { password: f.delpw.value }); S.user = null; S.st = S.fresh(); st = S.st; S.saveLocal(); delOpen = false; ob = 0; toast("Account and progress deleted"); render(); return; }
@@ -497,8 +641,30 @@ document.addEventListener("click", async (e) => {
   if (act === "test" || act === "jump") return start(act, track().units.find((u) => u.id === a1));
   if (act === "review") return start("review");
   if (act === "say") return say(a1);
+  if (act === "slow") return say(a1, true);
+  if (act === "closesheet") return closeSheet();
+  if (act === "install") return install();
+  if (act === "installlater") { st.installLater = Date.now() + 3 * 864e5; save(); return render(); }
+  if (act === "seg") { social.seg = a1; return render(); }
+  if (act === "reload") return loadSocial(true);
+  if (act === "privacy") { try { const r = await S.call("/api/social", "POST", { public: !S.user.public }); S.user.public = r.public; social.at = 0; } catch (err) { toast(err.message); } return render(); }
+  if (act === "smart") { st.settings.smart = !st.settings.smart; save(); return render(); }
+  if (act === "accept" || act === "unfriend") {
+    b.disabled = true;
+    try { await S.call(act === "accept" ? "/api/friends/accept" : "/api/friends", act === "accept" ? "POST" : "DELETE", { username: a1 }); } catch (err) { toast(err.message); }
+    return loadSocial(true);
+  }
+  if (act === "nudge") {
+    b.disabled = true;
+    try { const r = await S.call("/api/friends/nudge", "POST", { username: a1 }); toast(r.sent ? `Nudged ${a1}.` : `Nudge saved. ${a1} sees it when reminders are on.`); } catch (err) { toast(err.message); }
+    return loadSocial(true);
+  }
+  if (act === "sharename") {
+    const text = `Add me on Learn Mandarin, my username is ${S.user.username}. https://cn.borisnala.com`;
+    try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast("Copied. Paste it to a friend."); } } catch (err) { /* share sheet closed */ }
+    return;
+  }
   if (act === "locked") return toast("Finish the step before it, or take Jump Here on the unit.");
-  if (act === "soon") return toast(`${a1} opens after the beginner courses.`);
   if (act === "goal") { st.goal = +a1; save(); return render(); }
   if (act === "flip") { st[a1] = !st[a1]; save(); return render(); }
   if (act === "notify") { st.settings.notify[a1] = !st.settings.notify[a1]; save(); return render(); }
@@ -507,7 +673,7 @@ document.addEventListener("click", async (e) => {
   if (act === "pushtest") { try { const r = await S.call("/api/push/test", "POST", {}); toast(r.sent ? "Sent. It arrives in a few seconds." : "No device is set up for reminders. Turn them off and on again."); } catch (err) { toast(err.message); } return; }
   if (act === "pw") { pwOpen = !pwOpen; return render(); }
   if (act === "del") { delOpen = !delOpen; return render(); }
-  if (act === "logout") { await dropDevice(); await S.logout(); st = S.st; ob = 0; tab = "learn"; toast("Signed out. Progress on this device was cleared."); return render(); }
+  if (act === "logout") { await dropDevice(); await S.logout(); social.league = social.data = social.result = null; st = S.st; ob = 0; tab = "learn"; toast("Signed out. Progress on this device was cleared."); return render(); }
   if (act === "share") {
     const text = `${streakNow()} day streak and ${seen().length} words learned on Learn Mandarin. https://cn.borisnala.com`;
     try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast("Copied. Paste it anywhere."); } } catch (err) { /* share sheet closed */ }
@@ -525,6 +691,8 @@ document.addEventListener("click", async (e) => {
   if (act === "check") return ready(q) && grade();
   if (L.checked) return;
   if (act === "reveal") { L.reveal = true; return draw(); }
+  if (act === "listen") return listen();
+  if (act === "nospeak") { st.speakOff = Date.now() + 15 * 60000; L.spoke = "skip"; return advance(); }
   if (act === "pick") { L.pick = +a1; if (q.type === "hanzi") say(q.opts[L.pick]); return draw(); }
   if (act === "build") { if (!L.built.includes(+a1)) { L.built.push(+a1); say(q.tiles[+a1]); } return draw(); }
   if (act === "unbuild") { L.built.splice(+a1, 1); return draw(); }
@@ -553,8 +721,9 @@ navigator.serviceWorker?.addEventListener?.("message", (e) => { const p = e.data
 S.onstatus = () => { if (tab === "me" && !L && !auth) render(); };
 try { speechSynthesis.getVoices(); } catch (e) {}
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("/sw.js").catch(() => {});
+if (standalone() && !st.installed) st.installed = true;
 keepStreak();
 render();
-S.pull().then((ok) => { if (ok) { st = S.st; keepStreak(); if (!L) render(); } });
-self.LU = { W, LESSONS, TRACKS, toneOf, recall, state: () => st, lesson: () => L, nextStep }; // for tests
+S.pull().then((ok) => { if (ok) { st = S.st; if (standalone()) st.installed = true; keepStreak(); if (!L) render(); loadSocial(); } });
+self.LU = { W, LESSONS, TRACKS, toneOf, recall, state: () => st, lesson: () => L, nextStep, reloadSocial: () => loadSocial(true) }; // for tests
 }
