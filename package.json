@@ -1,0 +1,12 @@
+{
+  "name": "learn-mandarin",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev --local --test-scheduled",
+    "test": "node tests/course.test.js && node tests/logic.test.mjs && node tests/smoke.js",
+    "deploy": "./deploy.sh"
+  },
+  "devDependencies": {
+    "wrangler": "^4.20.0"
+  }
+}

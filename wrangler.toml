@@ -1,0 +1,23 @@
+# Learn Mandarin: static app in public/, the API in src/index.js, accounts and progress in D1, reminders by cron.
+name = "learn-mandarin"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+account_id = "d3cec726fc2c70a0f4e1bc7ee9567e31"
+workers_dev = false
+routes = [{ pattern = "cn.borisnala.com", custom_domain = true }]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "learn-mandarin"
+database_id = "0dcad973-f061-4936-94c7-7e04dd1b56ff"
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+APP_ORIGIN = "https://cn.borisnala.com"
