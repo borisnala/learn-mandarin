@@ -5,8 +5,11 @@ import { decide, compose, scoreTemplates, localParts } from "./remind.js";
 import * as social from "./social.js";
 
 const now = () => Math.floor(Date.now() / 1000);
-const SESSION_SECONDS = 60 * 86400;
-const MAX_SESSIONS = 5;
+// A session lasts 400 days (the longest a browser keeps a cookie) and renews itself on use, once a day at most,
+// so a learner who opens the app now and then never signs in again. Signing out or a password change ends it.
+const SESSION_SECONDS = 400 * 86400;
+const RENEW_AFTER = 86400;
+const MAX_SESSIONS = 10;
 const PBKDF2_ROUNDS = 100000;
 const MAX_FAILS = 5, LOCK_SECONDS = 900;
 const IP_LIMIT = 30, IP_WINDOW = 3600;
@@ -47,7 +50,7 @@ async function startSession(req, env, userId, body) {
   const raw = hex(32);
   await env.DB.batch([
     env.DB.prepare("INSERT INTO sessions (hash, user_id, expires) VALUES (?, ?, ?)").bind(await sha(raw), userId, now() + SESSION_SECONDS),
-    // a learner may use a phone and a laptop: the newest 5 sessions stay
+    // a learner may use a phone, a tablet and a laptop: the 10 most recently used sessions stay
     env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND hash NOT IN (SELECT hash FROM sessions WHERE user_id = ? ORDER BY expires DESC LIMIT ?)").bind(userId, userId, MAX_SESSIONS),
   ]);
   return json(body, 200, { "set-cookie": `${cookieName(req)}=${raw}; ${cookieFlags(req)}; Max-Age=${SESSION_SECONDS}` });
@@ -55,7 +58,14 @@ async function startSession(req, env, userId, body) {
 async function userOf(req, env) {
   const token = cookieOf(req);
   if (!token) return null;
-  return env.DB.prepare("SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash = ? AND s.expires > ?").bind(await sha(token), now()).first();
+  const hash = await sha(token);
+  const u = await env.DB.prepare("SELECT u.id, u.username, s.expires FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.hash = ? AND s.expires > ?").bind(hash, now()).first();
+  if (!u) return null;
+  if (u.expires < now() + SESSION_SECONDS - RENEW_AFTER) {
+    await env.DB.prepare("UPDATE sessions SET expires = ? WHERE hash = ?").bind(now() + SESSION_SECONDS, hash).run();
+    u.renew = `${cookieName(req)}=${token}; ${cookieFlags(req)}; Max-Age=${SESSION_SECONDS}`;
+  }
+  return u;
 }
 
 // ---------- limits
@@ -233,11 +243,23 @@ async function api(req, env) {
   }
   if (p === "/api/push/key" && m === "GET") return env.VAPID_JWK ? json({ key: vapidPublic(env) }) : fail("Reminders are not set up yet.", 503);
   if (!user) return fail("Sign in first.", 401);
+  const res = await signedIn(req, env, user, url, p, m);
+  if (user.renew) res.headers.append("set-cookie", user.renew);
+  return res;
+}
+async function signedIn(req, env, user, url, p, m) {
   if (p === "/api/me" && m === "GET") {
-    const row = await env.DB.prepare("SELECT data, updated FROM progress WHERE user_id = ?").bind(user.id).first();
-    const subs = await env.DB.prepare("SELECT COUNT(*) AS n FROM push_subs WHERE user_id = ?").bind(user.id).first();
-    const s = await env.DB.prepare("SELECT tier, public FROM social WHERE user_id = ?").bind(user.id).first();
-    return json({ username: user.username, data: row ? JSON.parse(row.data) : null, updated: row ? row.updated : 0, devices: subs.n, public: s ? !!s.public : true });
+    // one round trip; the document only when it changed since the browser's last sync
+    const since = Math.max(0, +url.searchParams.get("since") || 0);
+    const [prog, subs, soc] = await env.DB.batch([
+      env.DB.prepare("SELECT updated, CASE WHEN updated > ? THEN data END AS data FROM progress WHERE user_id = ?").bind(since, user.id),
+      env.DB.prepare("SELECT COUNT(*) AS n FROM push_subs WHERE user_id = ?").bind(user.id),
+      env.DB.prepare("SELECT public FROM social WHERE user_id = ?").bind(user.id),
+    ]);
+    const row = prog.results[0], s = soc.results[0];
+    const out = { username: user.username, updated: row ? row.updated : 0, devices: subs.results[0].n, public: s ? !!s.public : true };
+    if (!row) out.data = null; else if (row.data !== null) out.data = JSON.parse(row.data);
+    return json(out);
   }
   if (p === "/api/progress" && m === "PUT") {
     const body = await req.json();

@@ -1,8 +1,14 @@
 // State, merge and sync. The learner's progress is one JSON document: kept in this browser, and for a signed-in learner
 // also on the server (PUT /api/progress). Two devices merge, never overwrite (merge below), so nothing learned is lost.
+// Each account has its own copy here (lm-state-v3:<name>) plus a small cache (lm-cache:<name>: the account, the server
+// version last synced, unsent changes, the league). The app opens signed in and offline from them, and a second
+// account on the same browser never mixes with the first.
 "use strict";
 (() => {
-const KEY = "lm-state-v3", OLD = "lu-chinese-v2";
+const KEY = "lm-state-v3", OLD = "lu-chinese-v2", WHO = "lm-who";
+const stateKey = (name) => (name ? `${KEY}:${name.toLowerCase()}` : KEY), cacheKey = (name) => `lm-cache:${name.toLowerCase()}`;
+const read = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
+const write = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* private window: memory only */ } };
 const zone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (e) { return "UTC"; } };
 const fresh = () => ({ v: 3, ts: 0, onboarded: false, track: "everyday", goal: 20, pinyin: true, sound: true,
   done: {}, tested: {}, xp: {}, lessons: {}, streak: 0, best: 0, last: "", freezes: 0, frozen: [], words: {}, right: 0, tries: 0,
@@ -18,14 +24,12 @@ function upgrade(s) {
   if (!Array.isArray(out.frozen)) out.frozen = [];
   return out;
 }
-function load() {
-  try {
-    const now = JSON.parse(localStorage.getItem(KEY));
-    if (now) return upgrade(now);
-    const old = JSON.parse(localStorage.getItem(OLD)); // the first version's progress carries over
-    if (old) return upgrade(old);
-  } catch (e) { /* private window */ }
-  return fresh();
+// this browser's copy: the signed-in account's, else the guest's (the first version's progress carries over)
+function load(name) {
+  const now = read(stateKey(name));
+  if (now) return upgrade(now);
+  const old = name ? null : read(OLD);
+  return old ? upgrade(old) : fresh();
 }
 
 // Union of two learners' records: what either device learned stays learned
@@ -71,52 +75,94 @@ async function call(path, method = "GET", body) {
   return data;
 }
 
+const who = read(WHO), cached = who ? read(cacheKey(who)) : null;
+if (cached && !read(stateKey(who))) cached.updated = 0; // the copy was cleared: the next pull fetches all of it
 const S = {
-  st: load(), user: null, status: "local", fresh, merge, upgrade, call, timer: 0,
-  saveLocal() { try { localStorage.setItem(KEY, JSON.stringify(S.st)); } catch (e) {} },
+  // signed in from the cache at once; the first pull confirms the session or signs out
+  st: load(cached ? who : ""), user: cached && cached.user ? cached.user : null, status: cached ? "cached" : "local",
+  cache: cached || {}, fresh, merge, upgrade, call, timer: 0, pulled: 0,
+  saveLocal() { write(stateKey(S.user && S.user.username), S.st); },
+  keep() { if (S.user) write(cacheKey(S.user.username), { ...S.cache, user: S.user }); },
+  // a named part of the account's cache (the league, the friends): kept with the account, gone at sign-out
+  get(name) { return S.user ? S.cache[name] : undefined; },
+  put(name, v) { if (!S.user) return; S.cache[name] = v; S.keep(); },
+  // the account's copy here and on this browser become one person's; another account's copy is never read
+  become(user) {
+    if (S.user && S.user.username.toLowerCase() === user.username.toLowerCase()) { S.user = { ...S.user, ...user }; S.keep(); return; }
+    const mine = read(stateKey(user.username)), saved = read(cacheKey(user.username));
+    // a guest's progress joins the account they sign in to; another account's never does
+    const guest = !S.user && S.st.onboarded ? S.st : null;
+    S.user = user; S.cache = mine && saved ? saved : {};
+    S.st = guest ? merge(mine || fresh(), guest) : mine ? upgrade(mine) : fresh();
+    if (guest) { S.cache.dirty = true; write(KEY, null); write(OLD, null); }
+    write(WHO, user.username); S.saveLocal(); S.keep();
+  },
+  // signed out, or the session ended: this browser shows the guest's copy, the account's stays for the next sign-in
+  leave(forget) {
+    if (S.user && forget) { write(stateKey(S.user.username), null); write(cacheKey(S.user.username), null); }
+    write(WHO, null); clearTimeout(S.timer);
+    S.user = null; S.cache = {}; S.st = load(""); S.status = "local";
+  },
   // every change: this browser at once, the account a moment later (one write for a burst of changes)
   save(summary) {
     S.st.ts = Date.now();
     if (summary) S.st.summary = summary();
     S.saveLocal();
     if (!S.user) return;
+    if (!S.cache.dirty) { S.cache.dirty = true; S.keep(); }
     clearTimeout(S.timer);
     S.timer = setTimeout(S.push, 1200);
   },
+  // only when something changed since the last write, so a quiet open sends nothing
   async push() {
     clearTimeout(S.timer);
-    if (!S.user) return;
-    try { await call("/api/progress", "PUT", { data: S.st }); S.status = "saved"; }
-    catch (e) { S.status = e.status === 401 ? "signedout" : "offline"; if (e.status === 401) S.user = null; }
+    if (!S.user || !S.cache.dirty) return;
+    try {
+      const r = await call("/api/progress", "PUT", { data: S.st });
+      S.cache.updated = r.updated; S.cache.dirty = false; S.keep(); S.status = "saved";
+    } catch (e) {
+      if (e.status === 401) S.leave(false); else S.status = "offline"; // unsent changes stay marked for the next try
+    }
     S.onstatus && S.onstatus();
   },
-  // on start and when the app comes back to the front: the account's copy merged in
-  async pull() {
+  // on start and when the app comes back to the front: the account's copy merged in. The server sends the
+  // document only when it changed since this browser's last sync (since=), so most pulls are a few bytes.
+  async pull(force) {
+    if (!force && Date.now() - S.pulled < 15000) return !!S.user;
     try {
-      const me = await call("/api/me");
-      S.user = { username: me.username, devices: me.devices, public: me.public !== false };
-      const merged = merge(S.st, me.data);
-      const changed = !same(merged, me.data || {});
-      S.st = merged; S.saveLocal(); S.status = "saved";
-      if (changed) await S.push();
+      const since = S.user && S.cache.updated ? S.cache.updated : 0;
+      const me = await call(`/api/me?since=${since}`);
+      S.pulled = Date.now();
+      S.become({ username: me.username, devices: me.devices, public: me.public !== false });
+      if (me.data !== undefined) {
+        const merged = merge(S.st, me.data);
+        if (!same(merged, me.data || {})) S.cache.dirty = true;
+        S.st = merged; S.cache.updated = me.updated; S.saveLocal(); S.keep();
+      }
+      S.status = "saved";
+      if (S.cache.dirty) await S.push();
       return true;
     } catch (e) {
-      if (e.status === 401) { S.user = null; S.status = "local"; } else S.status = S.user ? "offline" : "local";
+      if (e.status === 401) S.leave(false); else S.status = S.user ? "offline" : "local";
       return false;
     }
   },
   async signup(username, password) {
     const r = await call("/api/signup", "POST", { username, password, data: { ...S.st, ts: Date.now() } });
-    S.user = { username: r.username, devices: 0, public: true }; S.status = "saved";
+    write(KEY, null); write(OLD, null);
+    S.user = { username: r.username, devices: 0, public: true }; S.cache = { updated: r.updated || 0 };
+    write(WHO, r.username); S.saveLocal(); S.keep(); S.status = "saved"; S.pulled = Date.now();
     return r;
   },
   async login(username, password) {
-    await call("/api/login", "POST", { username, password });
-    await S.pull();
+    const r = await call("/api/login", "POST", { username, password });
+    S.become({ username: r.username, devices: 0, public: true });
+    await S.pull(true);
   },
+  // a shared phone keeps nothing of the account after sign-out
   async logout() {
     try { await call("/api/logout", "POST", {}); } catch (e) { /* signed out here either way */ }
-    S.user = null; S.st = fresh(); S.saveLocal(); S.status = "local";
+    S.leave(true); write(KEY, null); S.st = fresh(); S.saveLocal();
   }
 };
 self.STORE = S;

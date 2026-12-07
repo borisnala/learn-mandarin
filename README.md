@@ -41,7 +41,16 @@ last. Settings follow the newer copy.
 
 **Accounts follow the Autoply Worker.** PBKDF2-SHA256 passwords (100,000 rounds), a random session token stored only as
 its SHA-256, an HttpOnly SameSite=Strict `__Host-` cookie, 5 wrong passwords lock an account for 15 minutes, 30
-failures an hour lock a network. Every write must be JSON, which a form on another site cannot send.
+failures an hour lock a network. Every write must be JSON, which a form on another site cannot send. A session lasts
+400 days, the longest a browser keeps a cookie, and renews on use once a day, so a learner never signs in again unless
+they sign out or change the password. Each learner keeps the 10 most recently used sessions.
+
+**Each account is cached on its own.** The browser keeps one copy of progress per account (`lm-state-v3:<name>`) and
+a small cache beside it (`lm-cache:<name>`: the account, the server version last synced, whether changes are unsent,
+the league and friends). The app opens signed in, and offline, from these. A pull sends `since=<version>` and the
+server returns the document only when it changed, in one D1 round trip; a push happens only when something changed.
+A second account on the same browser never reads the first one's copy, and signing out deletes the account's copy
+there. The service worker revalidates app files with their ETag, so an unchanged file costs a 304.
 
 **Pushes carry no text.** The cron decides, stores the notification, and sends an empty Web Push signed with VAPID. The
 service worker then asks `/api/notifications/latest` with the learner's own cookie. Nothing readable passes through the
@@ -101,8 +110,9 @@ This app copies none of its name, mascot, art or wording.
    earn 15 minutes of double XP instead. Five achievement tracks with levels: streak, words, unit tests, perfect
    lessons, total XP.
 11. **Speaking and listening slowly.** One "Say it" exercise per lesson where the browser has speech recognition; it
-   never costs a life and "Can't Speak Now" skips it for 15 minutes. Every voice button has a Slow twin at about half
-   speed, one syllable at a time.
+   never costs a life and "Can't Speak Now" skips it for 15 minutes. Every voice button, the answer sheet and the
+   word list have a Slow button: a word at half speed, a sentence one word at a time with a pause between. Words are
+   never cut into syllables, which would lose tone changes such as 你好 (nǐ hǎo said as ní hǎo).
 12. **Feedback on every answer.** A sound, a vibration, the right answer shown at once, a running "in a row" count.
 
 ## Why a banking and finance track

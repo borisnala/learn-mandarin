@@ -136,4 +136,53 @@ t("merge with no server copy upgrades the local one", () => {
   assert.equal(m.settings.time, "19:00");
 });
 
+// The per-account copy on one browser: a fake localStorage and a scripted server
+function browser(store = new Map()) {
+  const calls = [], server = { me: null, updated: 0 };
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  const fetch = async (path, o = {}) => {
+    calls.push(`${o.method || "GET"} ${path}`);
+    if (path === "/api/login") return reply(200, { username: JSON.parse(o.body).username });
+    if (path === "/api/logout") return reply(200, { ok: true });
+    if (path.startsWith("/api/me")) {
+      if (!server.me) return reply(401, { error: "Sign in first." });
+      const since = +new URL(path, "http://x").searchParams.get("since");
+      return reply(200, { username: server.me, updated: server.updated, ...(server.updated > since ? { data: server.data } : {}) });
+    }
+    if (path === "/api/progress") { server.data = JSON.parse(o.body).data; server.updated += 1; return reply(200, { updated: server.updated }); }
+    return reply(404, {});
+  };
+  const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+  const c = { self: {}, localStorage, fetch, Intl, JSON, Date, Math, Object, Array, Set, URL, setTimeout, clearTimeout, console };
+  vm.runInNewContext(fs.readFileSync(new URL("../public/store.js", import.meta.url), "utf8"), c);
+  return { S: c.self.STORE, calls, server, store };
+}
+await (async () => {
+  const b = browser();
+  b.server.me = "amy"; b.server.data = { ...b.S.fresh(), onboarded: true, done: { a1: 1 }, ts: 5 }; b.server.updated = 7;
+  await b.S.login("amy", "pw");
+  assert.ok(b.S.st.done.a1, "amy's progress arrives");
+  // amy's session ends on the server; a different learner signs in on the same browser
+  b.server.me = null; await b.S.pull(true);
+  assert.equal(b.S.user, null);
+  b.server.me = "ben"; b.server.data = { ...b.S.fresh(), onboarded: true, done: { b1: 1 }, ts: 6 }; b.server.updated = 9;
+  await b.S.login("ben", "pw");
+  assert.ok(b.S.st.done.b1 && !b.S.st.done.a1, "ben's copy never takes amy's lessons");
+  assert.ok(!b.server.data.done.a1, "and none reach ben's account");
+  // a quiet pull downloads no document and sends nothing; one change sends once
+  b.calls.length = 0; await b.S.pull(true);
+  assert.deepEqual([...b.calls], ["GET /api/me?since=9"]);
+  b.S.st.goal = 50; b.S.save(); await b.S.push(); await b.S.push();
+  assert.equal(b.calls.filter((x) => x.startsWith("PUT")).length, 1);
+  // the next open is signed in at once, from this browser's copy
+  const again = browser(b.store);
+  assert.equal(again.S.user.username, "ben");
+  assert.equal(again.S.st.goal, 50);
+  // sign-out keeps nothing of ben on this browser, and amy's copy waits for her
+  await b.S.logout();
+  assert.ok(![...b.store.keys()].some((k) => k.includes("ben")));
+  assert.ok(b.store.has("lm-state-v3:amy"));
+  n++;
+})();
+
 console.log(`logic: ${n} checks passed`);

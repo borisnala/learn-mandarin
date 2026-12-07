@@ -29,6 +29,8 @@ subagent that reads code.
 ## Rules
 - Progress is one JSON document. A new field needs a default in `fresh()` and a rule in `merge()` in store.js, so two
   devices never lose it. Test it in `tests/logic.test.mjs`.
+- The browser cache is per account (store.js: `stateKey`, `cacheKey`, `S.get`/`S.put`). Data that belongs to an
+  account goes there, never in a shared key, and `S.leave(true)` must remove it.
 - `summary` (sent with every save) is what the cron sees: the pending test, the next lesson, the week's XP. A reminder
   that needs a new fact gets it there.
 - Reminder text lives in `src/remind.js` as templates. Add a template rather than editing a working one: the bandit

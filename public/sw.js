@@ -1,6 +1,7 @@
-// Opens the app instantly and offline and updates it in the background (stale while revalidate). /api is never cached.
+// Opens the app instantly and offline and updates it in the background (stale while revalidate, asking with the file's
+// ETag, so an unchanged file costs a 304). /api is never cached here: each account's data is cached by store.js.
 // Reminders: the push carries no words. The service worker asks the server, with the learner's own cookie, what to show.
-const VERSION = "lm-2";
+const VERSION = "lm-3";
 const SHELL = ["/", "/app.js", "/app.css", "/course.js", "/store.js", "/glass.js", "/manifest.webmanifest", "/icon-192.png", "/favicon-32.png", "/apple-touch-icon.png", "/icon-512.png"];
 
 self.addEventListener("install", (e) => {
@@ -16,7 +17,7 @@ self.addEventListener("fetch", (e) => {
   if (!SHELL.includes(path)) return;
   e.respondWith(caches.open(VERSION).then(async (c) => {
     const hit = await c.match(path);
-    const fresh = fetch(path, { cache: "no-store" }).then((r) => { if (r.ok) c.put(path, r.clone()); return r; });
+    const fresh = fetch(path, { cache: "no-cache" }).then((r) => { if (r.ok) c.put(path, r.clone()); return r; });
     if (hit) { e.waitUntil(fresh.catch(() => {})); return hit; }
     return fresh;
   }));

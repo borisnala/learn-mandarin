@@ -118,13 +118,29 @@ function sfx(kind) {
   } catch (e) { /* colours still show the result */ }
   try { navigator.vibrate?.(kind === "bad" ? [30, 40, 30] : 12); } catch (e) {}
 }
-// the voice at learning speed, or slow: about half speed, each syllable apart
+// The voice. Normal: the whole text at learning speed. Slow: a word at half speed, a sentence one word at a time
+// with a pause between, so each word keeps its own tones (a syllable on its own would lose tone changes like 你好).
+// Words of a sentence travel as "我|是|学生". The Chinese voice loads late in some browsers, so it is looked up again.
+let zhVoice = null, sayRun = 0, saying = [];
+const findVoice = () => { try { const vs = speechSynthesis.getVoices(); zhVoice = vs.find((x) => /^zh[-_](CN|Hans)/i.test(x.lang)) || vs.find((x) => /^(zh|cmn)/i.test(x.lang) && !/HK|TW|yue/i.test(x.lang)) || null; } catch (e) {} };
 function say(text, slow) {
   if (!st.sound || !("speechSynthesis" in window)) return;
   try {
-    const u = new SpeechSynthesisUtterance(slow ? [...text].join(" ") : text); u.lang = "zh-CN"; u.rate = slow ? .45 : .8;
-    const v = speechSynthesis.getVoices().find((x) => /^zh[-_]?(CN|Hans)?/i.test(x.lang)); if (v) u.voice = v;
-    speechSynthesis.cancel(); speechSynthesis.speak(u);
+    if (!zhVoice) findVoice();
+    const run = ++sayRun, words = String(text).split("|").filter(Boolean);
+    const parts = slow && words.length > 1 ? words : [words.join("")];
+    const speak = (i) => {
+      if (run !== sayRun || i >= parts.length) return;
+      const u = new SpeechSynthesisUtterance(parts[i]);
+      u.lang = "zh-CN"; u.rate = slow ? (parts.length > 1 ? .6 : .5) : .85; if (zhVoice) u.voice = zhVoice;
+      u.onend = () => setTimeout(() => speak(i + 1), 320);
+      saying = [u]; // a reference, or some browsers drop the utterance before onend
+      speechSynthesis.speak(u);
+    };
+    const busy = speechSynthesis.speaking || speechSynthesis.pending;
+    speechSynthesis.cancel();
+    // Safari drops a speak() that follows cancel() at once; a first tap still speaks inside the tap
+    if (busy) setTimeout(() => speak(0), 80); else speak(0);
   } catch (e) {}
 }
 let toastTimer = 0;
@@ -163,8 +179,22 @@ const app = document.getElementById("app"), tabs = document.getElementById("tabs
 const TABS = [["learn", "Learn"], ["review", "Review"], ["league", "League"], ["progress", "Progress"], ["me", "Profile"]];
 let tab = (location.hash || "#learn").slice(1);
 if (!TABS.some(([k]) => k === tab)) tab = "learn";
-let scrolled = false, ob = 0, auth = null, pwOpen = false, delOpen = false, armed = 0;
-const go = (t) => { if (t === tab) return app.scrollTo({ top: 0, behavior: "smooth" }); tab = t; history.replaceState(null, "", "#" + t); render(); app.scrollTo(0, 0); };
+let segFrom = -1, glide = false, ob = 0, auth = null, pwOpen = false, delOpen = false, armed = 0;
+const go = (t) => { if (t === tab) return app.scrollTo({ top: 0, behavior: "smooth" }); tab = t; history.replaceState(null, "", "#" + t); render(); };
+// Where each page was left: a tab, and on Learn each course on its own. Coming back to a tab lands there. Choosing a
+// course lands on where the learner is in it, its next lesson, and so does Learn after a lesson ends (the road moved on).
+const place = {};
+let shown = "";
+const viewKey = () => (auth ? "auth" : !st.onboarded ? "welcome" : tab === "learn" ? `learn:${st.track}` : tab === "league" ? `league:${social.seg}` : tab);
+const forget = (k) => { if (k) delete place[k]; else for (const x of Object.keys(place)) delete place[x]; };
+const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+function land(k, glide) {
+  if (place[k] != null) return app.scrollTo(0, place[k]);
+  const n = k.startsWith("learn:") && (app.querySelector(".node.next") || [...app.querySelectorAll(".node.done")].pop());
+  if (!n) return app.scrollTo(0, 0);
+  const r = n.getBoundingClientRect();
+  app.scrollTo({ top: Math.max(0, r.top + r.height / 2 + app.scrollTop - app.clientHeight * .55), behavior: glide && !calm() ? "smooth" : "auto" });
+}
 
 function head(title) {
   const s = streakNow();
@@ -221,7 +251,7 @@ function learnPage() {
   const gate = nx && nx.kind === "test" ? `<div class="card gate"><strong>The Unit ${nx.ui + 1} test opens Unit ${nx.ui + 2}</strong><span class="muted">10 questions, no pinyin. 8 right passes.</span><button class="primary" data-act="test:${nx.u.id}">Take the Test</button></div>` : "";
   const nudge = !S.user && seen().length >= 4 ? `<button class="card nudge" data-act="auth:signup"><span class="qico">${I.bell}</span><span class="stack grow"><strong>Save your progress</strong><span class="muted">Create an account to keep your streak on every device and get reminders.</span></span></button>` : "";
   return `${head("Learn")}
-    <div class="trackseg" role="tablist" aria-label="Course">${Object.entries(TRACKS).map(([k, tr]) => `<button class="${st.track === k ? "on" : ""}" role="tab" aria-selected="${st.track === k}" data-act="track:${k}">${tr.short}</button>`).join("")}</div>
+    <div class="trackseg" role="tablist" aria-label="Course" style="--i:${Object.keys(TRACKS).indexOf(st.track)}">${Object.entries(TRACKS).map(([k, tr]) => `<button class="${st.track === k ? "on" : ""}" role="tab" aria-selected="${st.track === k}" data-act="track:${k}">${tr.short}</button>`).join("")}</div>
     ${gate}
     <div class="card"><div class="goal">${ring(xpToday(), st.goal)}<div class="stack grow"><strong>${left ? `${left} XP to today's goal` : "Daily goal reached"}</strong><span class="muted">${nx ? (nx.kind === "test" ? `Next: the Unit ${nx.ui + 1} test` : `Next: ${nx.l.t}`) : `${track().short} course finished`}</span></div></div></div>
     ${nudge}${installCard()}
@@ -231,11 +261,11 @@ function learnPage() {
 function reviewPage() {
   const due = dueWords(), words = seen().sort((a, b) => recall(a) - recall(b));
   const rows = words.map((h) => { const p = recall(h), lv = level(p);
-    return `<button class="row word" data-act="say:${h}"><span class="hz">${h}</span><span class="stack grow"><span>${W[h].e}</span><span class="small">${W[h].p}</span></span>${p < .5 ? '<span class="tag">Due</span>' : ""}<span class="str ${lv <= 2 ? "weak" : ""}" aria-label="Memory ${lv} of 5">${[1, 2, 3, 4, 5].map((n) => `<i class="${lv >= n ? "on" : ""}"></i>`).join("")}</span></button>`; }).join("");
+    return `<div class="row word"><button class="wordtap" data-act="say:${h}" aria-label="Play ${W[h].e}"><span class="hz">${h}</span><span class="stack grow"><span>${W[h].e}</span><span class="small">${W[h].p}</span></span>${p < .5 ? '<span class="tag">Due</span>' : ""}<span class="str ${lv <= 2 ? "weak" : ""}" aria-label="Memory ${lv} of 5">${[1, 2, 3, 4, 5].map((n) => `<i class="${lv >= n ? "on" : ""}"></i>`).join("")}</span></button><button class="slowbtn sm" data-act="slow:${h}" aria-label="Play ${W[h].e} slowly">${I.slow}Slow</button></div>`; }).join("");
   return `${head("Review")}
     <div class="card"><strong>${due.length ? `${due.length} word${due.length > 1 ? "s" : ""} due` : words.length ? "Nothing due right now" : "No words yet"}</strong><span class="muted">${due.length ? "These are about to slip. Reviewing now makes them last longer next time." : words.length ? "Each word comes back right before you would forget it. Practise the weakest ones any time." : "Finish a lesson and its words show here."}</span></div>
     ${words.length >= 4 ? `<button class="primary" data-act="review">${due.length ? `Review ${Math.min(10, due.length)} Words` : "Practise Weakest Words"}</button>` : ""}
-    ${words.length ? `<section class="sec"><h2>Your Words</h2><div class="group">${rows}</div><p class="note">Tap a word to hear it. The bars show how likely you are to remember it today.</p></section>` : ""}`;
+    ${words.length ? `<section class="sec"><h2>Your Words</h2><div class="group">${rows}</div><p class="note">Tap a word to hear it, or Slow to hear it at half speed. The bars show how likely you are to remember it today.</p></section>` : ""}`;
 }
 function progressPage() {
   const acc = st.tries ? Math.round(st.right / st.tries * 100) : 0, total = Object.values(st.xp).reduce((a, b) => a + b, 0);
@@ -370,6 +400,8 @@ const closeSheet = () => { sheetEl.hidden = true; sheetEl.innerHTML = ""; };
 // ---------- leagues and friends
 const TIER = [["Bamboo", "竹", "#3f8f4a"], ["Lantern", "灯", "#d7261e"], ["Silk", "丝", "#b5579b"], ["Porcelain", "瓷", "#2f6db5"], ["Jade", "玉", "#11805f"], ["Dragon", "龙", "#b07800"]];
 const social = { league: null, data: null, at: 0, loading: false, seg: "league", err: "" };
+// The league and friends open from this account's cache at once, then refresh when older than 30 seconds
+function socialFromCache() { const c = S.get("social"); if (c && !social.league) { social.league = c.league; social.data = c.data; social.at = c.at || 0; } }
 async function loadSocial(force) {
   if (!S.user || social.loading || (!force && Date.now() - social.at < 30000)) return;
   social.loading = true;
@@ -377,6 +409,7 @@ async function loadSocial(force) {
     const [lg, fr] = await Promise.all([S.call("/api/league"), S.call("/api/friends")]);
     social.league = lg; social.data = fr; social.err = "";
     if (lg.result) social.result = lg.result;
+    S.put("social", { league: { ...lg, result: null }, data: fr, at: Date.now() }); // the week's result shows once, so it is not kept
   } catch (e) { social.err = e.message; }
   social.loading = false; social.at = Date.now();
   if (!L && !auth) render();
@@ -385,7 +418,7 @@ const left = (ms) => { const h = Math.max(0, Math.floor(ms / 36e5)); return h >=
 const avatar = (name, me) => `<span class="ava ${me ? "me" : ""}" aria-hidden="true">${esc(name[0].toUpperCase())}</span>`;
 function leaguePage() {
   if (!S.user) return `${head("League")}<div class="card"><strong>Leagues and friends need an account</strong><span class="muted">Each week you join up to 29 other learners. The top fifth moves up a league. Add friends to keep a streak together.</span><button class="primary" data-act="auth:signup">Create Account</button><button class="ghost" data-act="auth:login">Sign In</button></div>`;
-  const seg = `<div class="trackseg" role="tablist" aria-label="League or friends">${[["league", "League"], ["friends", `Friends${social.data && social.data.incoming.length ? ` (${social.data.incoming.length})` : ""}`]].map(([k, n]) => `<button class="${social.seg === k ? "on" : ""}" role="tab" aria-selected="${social.seg === k}" data-act="seg:${k}">${n}</button>`).join("")}</div>`;
+  const seg = `<div class="trackseg" role="tablist" aria-label="League or friends" style="--i:${social.seg === "friends" ? 1 : 0}">${[["league", "League"], ["friends", `Friends${social.data && social.data.incoming.length ? ` (${social.data.incoming.length})` : ""}`]].map(([k, n]) => `<button class="${social.seg === k ? "on" : ""}" role="tab" aria-selected="${social.seg === k}" data-act="seg:${k}">${n}</button>`).join("")}</div>`;
   if (!social.league || !social.data) return `${head("League")}${seg}<div class="card"><span class="muted">${social.err ? esc(social.err) : "Loading"}</span>${social.err ? '<button class="ghost" data-act="reload">Try Again</button>' : ""}</div>`;
   return `${head("League")}${seg}${social.seg === "friends" ? friendsPart() : leaguePart()}`;
 }
@@ -420,6 +453,13 @@ function friendsPart() {
     <p class="note">The flame beside a friend counts the days you both practised since you became friends. Nudge sends them a reminder, once a day.</p>`;
 }
 function render() {
+  const k = viewKey();
+  if (k !== shown && shown && !/^(auth|welcome)$/.test(shown)) place[shown] = app.scrollTop;
+  paint();
+  if (k !== shown) { shown = k; land(k, glide); }
+  glide = false;
+}
+function paint() {
   if (auth) { app.innerHTML = authPage(); tabs.hidden = true; document.getElementById("username")?.focus(); return; }
   if (!st.onboarded) { app.innerHTML = welcome(); tabs.hidden = true; return; }
   tabs.hidden = false;
@@ -429,11 +469,10 @@ function render() {
   GLASS.badge("review", dueWords().length);
   GLASS.badge("league", social.data ? social.data.incoming.length : 0);
   if (tab === "league") loadSocial();
-  if (tab === "learn" && !scrolled) {
-    scrolled = true;
-    const n = app.querySelector(".node.next");
-    if (n) { const y = n.getBoundingClientRect().top + app.scrollTop - innerHeight * .62; if (y > 0) app.scrollTo(0, y); }
-  }
+  // the switch slides from the old choice to the new one, though the page under it was drawn again
+  const seg = segFrom >= 0 && app.querySelector(".trackseg");
+  if (seg) { const to = seg.style.getPropertyValue("--i"); seg.style.setProperty("--i", segFrom); seg.offsetWidth; seg.style.setProperty("--i", to); }
+  segFrom = -1;
 }
 
 // ---------- lesson engine
@@ -508,8 +547,9 @@ function body(q) {
   if (!q.tiles) q.tiles = shuffle([...q.s.zh, q.s.extra]);
   return h + `<p class="ask">${q.s.en}</p><div class="answer">${L.built.map((ti, k) => `<button class="tile hz" data-act="unbuild:${k}">${q.tiles[ti]}${pyOf(q.tiles[ti])}</button>`).join("")}</div><div class="bank">${q.tiles.map((w, ti) => `<button class="tile hz ${L.built.includes(ti) ? "used" : ""}" data-act="build:${ti}">${w}${pyOf(w)}</button>`).join("")}</div>`;
 }
-// the voice button and, beside it, the same words at half speed
-const voice = (h, size = "") => `<span class="voices"><button class="say ${size}" data-act="say:${h}" aria-label="Play">${I.speak}</button><button class="slowbtn" data-act="slow:${h}" aria-label="Play slowly">${I.slow}Slow</button></span>`;
+// the voice button and, beside it, the same words slowly. h is a word, or the words of a sentence as an array
+const voice = (h, size = "") => { const t = Array.isArray(h) ? h.join("|") : h; return `<span class="voices"><button class="say ${size}" data-act="say:${t}" aria-label="Play">${I.speak}</button><button class="slowbtn ${size}" data-act="slow:${t}" aria-label="Play slowly">${I.slow}Slow</button></span>`; };
+const spoken = (q) => (q.type === "build" ? q.s.zh : q.h);
 const answerText = (q) => q.type === "build" ? `${q.s.zh.join("")}, ${q.s.zh.map((w) => W[w].p).join(" ")}` : q.type === "tone" ? `${W[q.h].p}, tone ${toneOf(W[q.h].p)}` : `${q.h} ${W[q.h].p}, ${W[q.h].e}`;
 const auto = (q) => q.type === "intro" || q.type === "tip" || q.type === "match" || q.type === "speak";
 const ready = (q) => q.type === "intro" || q.type === "tip" || (q.type === "speak" ? !!L.spoke : false) || (q.type === "match" ? L.matched.length === q.words.length : q.type === "build" ? L.built.length > 0 : L.pick !== null);
@@ -517,7 +557,7 @@ function draw() {
   if (L.end) return drawEnd();
   const q = L.q[L.i], pct = L.solved / L.total * 100;
   const foot = L.checked
-    ? `<div class="lfoot sheet ${L.checked}" role="status"><div class="verdict"><strong>${L.checked === "ok" ? ["Nice", "Correct", "Well done", "Right"][L.right % 4] : "Not quite"}${L.checked === "ok" && L.combo >= 3 ? `<span class="combo">${L.combo} in a row</span>` : ""}</strong>${L.checked === "ok" ? "" : `<span>Answer: <span class="hz">${answerText(q)}</span></span>`}</div><button class="primary" data-act="next">Continue</button></div>`
+    ? `<div class="lfoot sheet ${L.checked}" role="status"><div class="verdict"><strong>${L.checked === "ok" ? ["Nice", "Correct", "Well done", "Right"][L.right % 4] : "Not quite"}${L.checked === "ok" && L.combo >= 3 ? `<span class="combo">${L.combo} in a row</span>` : ""}</strong>${L.checked === "ok" ? "" : `<span>Answer: <span class="hz">${answerText(q)}</span></span>`}</div>${spoken(q) ? `<div class="fbvoice">${voice(spoken(q), "sm")}</div>` : ""}<button class="primary" data-act="next">Continue</button></div>`
     : `<div class="lfoot"><button class="primary" data-act="${auto(q) ? "next" : "check"}" ${ready(q) ? "" : "disabled"}>${auto(q) ? "Continue" : "Check"}</button></div>`;
   box.innerHTML = `<div class="lesson" role="dialog" aria-label="Lesson"><div class="lhead"><button class="x" data-act="quit" aria-label="Leave">${I.close}</button><div class="prog" role="progressbar" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></div>${L.test ? `<span class="small num">${Math.min(L.i + 1, L.q.length)}/${L.q.length}</span>` : L.kind === "review" ? "" : `<span class="lives">${I.heart}${L.lives}</span>`}</div><div class="lbody">${body(q)}</div>${foot}</div>`;
 }
@@ -532,7 +572,7 @@ function grade() {
   L.checked = ok ? "ok" : "bad";
   if (!ok && L.kind === "lesson") L.q.push({ ...q, tiles: undefined, l: undefined, r: undefined });
   sfx(ok ? "ok" : "bad");
-  if (ok && q.h) setTimeout(() => say(q.h), 150);
+  if (ok && spoken(q)) setTimeout(() => say([].concat(spoken(q)).join("|")), 150);
   draw();
 }
 function advance() {
@@ -593,7 +633,7 @@ function drawEnd() {
     <div class="endstats"><div><strong class="goldtext">+${L.gain || 0}</strong><span class="small">XP</span></div><div><strong>${acc}%</strong><span class="small">Right</span></div><div><strong>${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}</strong><span class="small">Time</span></div></div></div>
     <div class="lfoot">${failed ? `<button class="primary" data-act="again">Try Again</button><button class="ghost" data-act="quit">Leave</button>` : `<button class="primary" data-act="quit">Continue</button>${keep ? '<button class="ghost" data-act="keep">Save My Progress</button>' : ""}`}</div></div>`;
 }
-function close() { if (L && !L.end) save(); L = null; box.hidden = true; box.innerHTML = ""; document.body.style.overflow = ""; render(); }
+function close() { if (L && !L.end) save(); const done = L && L.end; L = null; box.hidden = true; box.innerHTML = ""; document.body.style.overflow = ""; if (done && tab === "learn") { forget(viewKey()); shown = ""; } render(); }
 
 // ---------- forms
 document.addEventListener("submit", async (e) => {
@@ -605,7 +645,7 @@ document.addEventListener("submit", async (e) => {
       const u = f.username.value.trim(), p = f.password.value;
       if (auth === "signup") { await S.signup(u, p); toast("Account created. Your progress is saved."); }
       else { await S.login(u, p); st = S.st; toast(`Signed in as ${S.user.username}`); }
-      st = S.st; auth = null; scrolled = false; social.at = 0; social.league = social.data = social.result = null; render(); loadSocial(); return;
+      st = S.st; auth = null; forget(); social.at = 0; social.league = social.data = social.result = null; socialFromCache(); render(); loadSocial(); return;
     }
     if (f.id === "friendform") {
       const r = await S.call("/api/friends", "POST", { username: f.friendname.value.trim() });
@@ -613,7 +653,7 @@ document.addEventListener("submit", async (e) => {
       f.friendname.value = ""; await loadSocial(true); btn.disabled = false; return;
     }
     if (f.id === "pwform") { await S.call("/api/password", "POST", { old: f.oldpw.value, password: f.newpw.value }); pwOpen = false; toast("Password changed. Other devices sign in again."); render(); return; }
-    if (f.id === "delform") { await S.call("/api/account/delete", "POST", { password: f.delpw.value }); S.user = null; S.st = S.fresh(); st = S.st; S.saveLocal(); delOpen = false; ob = 0; toast("Account and progress deleted"); render(); return; }
+    if (f.id === "delform") { await S.call("/api/account/delete", "POST", { password: f.delpw.value }); S.leave(true); st = S.st; delOpen = false; social.league = social.data = social.result = null; forget(); ob = 0; toast("Account and progress deleted"); render(); return; }
   } catch (err) {
     const box2 = f.querySelector(".error");
     if (box2) { box2.textContent = err.message; box2.hidden = false; } else toast(err.message);
@@ -636,7 +676,7 @@ document.addEventListener("click", async (e) => {
   if (act === "authclose") { auth = null; return render(); }
   if (act === "keep") { close(); auth = "signup"; return render(); }
   if (act === "tab") return go(a1);
-  if (act === "track") { st.track = a1; scrolled = false; save(); return render(); }
+  if (act === "track") { if (st.track === a1) return; segFrom = Object.keys(TRACKS).indexOf(st.track); st.track = a1; forget(`learn:${a1}`); glide = tab === "learn"; save(); return render(); }
   if (act === "lesson") return start("lesson", lessons().find((x) => x.id === a1));
   if (act === "test" || act === "jump") return start(act, track().units.find((u) => u.id === a1));
   if (act === "review") return start("review");
@@ -645,7 +685,7 @@ document.addEventListener("click", async (e) => {
   if (act === "closesheet") return closeSheet();
   if (act === "install") return install();
   if (act === "installlater") { st.installLater = Date.now() + 3 * 864e5; save(); return render(); }
-  if (act === "seg") { social.seg = a1; return render(); }
+  if (act === "seg") { if (social.seg === a1) return; segFrom = social.seg === "friends" ? 1 : 0; social.seg = a1; return render(); }
   if (act === "reload") return loadSocial(true);
   if (act === "privacy") { try { const r = await S.call("/api/social", "POST", { public: !S.user.public }); S.user.public = r.public; social.at = 0; } catch (err) { toast(err.message); } return render(); }
   if (act === "smart") { st.settings.smart = !st.settings.smart; save(); return render(); }
@@ -673,7 +713,7 @@ document.addEventListener("click", async (e) => {
   if (act === "pushtest") { try { const r = await S.call("/api/push/test", "POST", {}); toast(r.sent ? "Sent. It arrives in a few seconds." : "No device is set up for reminders. Turn them off and on again."); } catch (err) { toast(err.message); } return; }
   if (act === "pw") { pwOpen = !pwOpen; return render(); }
   if (act === "del") { delOpen = !delOpen; return render(); }
-  if (act === "logout") { await dropDevice(); await S.logout(); social.league = social.data = social.result = null; st = S.st; ob = 0; tab = "learn"; toast("Signed out. Progress on this device was cleared."); return render(); }
+  if (act === "logout") { await dropDevice(); await S.logout(); social.league = social.data = social.result = null; st = S.st; ob = 0; tab = "learn"; forget(); toast("Signed out. Progress on this device was cleared."); return render(); }
   if (act === "share") {
     const text = `${streakNow()} day streak and ${seen().length} words learned on Learn Mandarin. https://cn.borisnala.com`;
     try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast("Copied. Paste it anywhere."); } } catch (err) { /* share sheet closed */ }
@@ -681,7 +721,7 @@ document.addEventListener("click", async (e) => {
   }
   if (act === "reset") {
     if (!armed) { armed = 1; b.textContent = "Tap again to clear all progress"; setTimeout(() => { armed = 0; if (tab === "me" && !L) render(); }, 4000); return; }
-    armed = 0; const keepSettings = st.settings; S.st = S.fresh(); st = S.st; st.settings = keepSettings; st.onboarded = true; scrolled = false; save(); tab = "learn"; return render();
+    armed = 0; const keepSettings = st.settings; S.st = S.fresh(); st = S.st; st.settings = keepSettings; st.onboarded = true; forget(); save(); tab = "learn"; return render();
   }
   if (!L) return;
   const q = L.q[L.i];
@@ -717,13 +757,32 @@ document.addEventListener("visibilitychange", async () => {
   if (S.user) { await S.pull(); st = S.st; }
   keepStreak(); render();
 });
+// The page ends at its edges. iOS bounces a scroller past its top and bottom even with overscroll-behavior: none on
+// older versions, so a drag that would only pull the page away from an edge is stopped, as Autoply does at the top.
+let edge = null;
+document.addEventListener("touchstart", (e) => {
+  const sc = e.touches.length === 1 && e.target.closest && e.target.closest("main, .lbody");
+  edge = sc ? { sc, x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+}, { passive: true });
+document.addEventListener("touchmove", (e) => {
+  if (!edge || !e.cancelable) return;
+  const { sc } = edge, dx = e.touches[0].clientX - edge.x, dy = e.touches[0].clientY - edge.y;
+  if (Math.abs(dy) <= Math.abs(dx)) return;
+  const atTop = sc.scrollTop <= 0, atEnd = sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 1;
+  if ((dy > 0 && atTop) || (dy < 0 && atEnd)) e.preventDefault();
+}, { passive: false });
 navigator.serviceWorker?.addEventListener?.("message", (e) => { const p = e.data && e.data.place; if (p && TABS.some(([k]) => k === p) && !L) go(p); });
 S.onstatus = () => { if (tab === "me" && !L && !auth) render(); };
-try { speechSynthesis.getVoices(); } catch (e) {}
+try { findVoice(); speechSynthesis.addEventListener("voiceschanged", findVoice); } catch (e) {}
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("/sw.js").catch(() => {});
 if (standalone() && !st.installed) st.installed = true;
 keepStreak();
+socialFromCache();
 render();
-S.pull().then((ok) => { if (ok) { st = S.st; if (standalone()) st.installed = true; keepStreak(); if (!L) render(); loadSocial(); } });
+S.pull(true).then((ok) => {
+  st = S.st;
+  if (!ok && !S.user) { social.league = social.data = null; if (!L) render(); return; } // the session ended: the guest's copy shows
+  if (standalone()) st.installed = true; keepStreak(); if (!L) render(); loadSocial();
+});
 self.LU = { W, LESSONS, TRACKS, toneOf, recall, state: () => st, lesson: () => L, nextStep, reloadSocial: () => loadSocial(true) }; // for tests
 }
