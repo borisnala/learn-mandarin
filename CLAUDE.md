@@ -40,6 +40,10 @@ subagent that reads code.
 - Secrets: `VAPID_JWK` is a Worker secret. Pipe it from `scripts/vapid_key.js` to `wrangler secret put`; never print it.
 - Pinyin carries tone marks, never numbers. A sentence uses only words taught before it. Every English meaning is
   unique. Check every claim about Chinese against a dictionary.
+- Liquid Glass only on what floats above the page (owner 2026-12-07; Apple HIG, Materials): the tab bar, the
+  header's streak and XP chips (`.top .chip`), the lesson close button `.x`, the toast and the sheet. Every button
+  inside a page stays a solid control. Neutral glass, no tint, no gold (a gold pass was rejected and reverted). The
+  rules sit in the last block of `public/app.css`. Glass grows to scale 1.1 under the finger.
 - Text in the app: plain words, no em dashes, sentence case for body text, Title Case on buttons. Use the
   human-technical-writing style for docs.
 - An original app: its own name, look and copy. Common learning-app mechanics only, never another app's name, mascot,
